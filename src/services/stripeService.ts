@@ -12,6 +12,7 @@ import {
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
 import { renderTemplate } from "./emailTemplateService.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 const frontendUrl = (): string => (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
 
@@ -530,7 +531,7 @@ export class StripeService {
 
     const student = await findStudent(order.student_id);
     const settings = getCachedInstituteSettings();
-    const adminEmail = settings.support_email || process.env.ADMIN_EMAIL || "admin@topgrade.edu";
+    const adminEmail = getPrimaryAdminEmail();
 
     void renderTemplate("CARD_DISPUTE_OPENED", {
       order_number: order.order_number,

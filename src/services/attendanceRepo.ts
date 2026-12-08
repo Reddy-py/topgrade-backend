@@ -158,9 +158,39 @@ export async function listAttendance(f: { studentIds?: string[]; courseId?: stri
   return (data || []).map(fromRow);
 }
 
-export async function statsFor(studentIdOrCode: string, threshold = 75) {
+export async function statsFor(
+  studentIdOrCode: string,
+  optionsOrThreshold: number | { courseId?: string; courseName?: string; threshold?: number } = 75
+) {
+  const opts = typeof optionsOrThreshold === "number"
+    ? { threshold: optionsOrThreshold }
+    : optionsOrThreshold;
+  const threshold = opts.threshold ?? 75;
+
   const student = await findStudent(studentIdOrCode);
-  const records = student ? await listAttendance({ studentIds: [student.id] }) : [];
+  let records = student ? await listAttendance({ studentIds: [student.id] }) : [];
+
+  // Filter strictly to the target course when courseId or courseName is supplied (per-course percentage)
+  if (opts.courseId || opts.courseName) {
+    const cIdLower = String(opts.courseId || "").trim().toLowerCase();
+    const cNameLower = String(opts.courseName || "").trim().toLowerCase();
+    const cKey = classKeyOf({
+      ...(opts.courseId ? { courseId: opts.courseId } : {}),
+      ...(opts.courseName ? { courseName: opts.courseName } : {})
+    });
+
+    records = records.filter((r) => {
+      const rId = String(r.courseId || "").trim().toLowerCase();
+      const rName = String(r.courseName || "").trim().toLowerCase();
+      const rKey = classKeyOf({ courseId: r.courseId, courseName: r.courseName });
+      return (
+        (cIdLower && rId === cIdLower) ||
+        (cNameLower && rName === cNameLower) ||
+        (cKey && rKey === cKey)
+      );
+    });
+  }
+
   const total = records.length;
   const present = records.filter(r => isAttended(r.status)).length;
   const late = records.filter(r => r.status === "LATE").length;

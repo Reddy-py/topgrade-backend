@@ -726,7 +726,7 @@ export class ScheduleDataService {
     student_name: string;
     student_code?: string;
   }): Promise<ScheduleSlot> {
-    await ScheduleSlotService.bookSlot(params.student_id, params.schedule_id);
+    await ScheduleSlotService.bookSlot(params.student_id, params.schedule_id, { skipApprovalCheck: true });
     const slot = (await this.listSchedules()).find(s => s.id === params.schedule_id);
     if (!slot) throw new Error(`Schedule slot '${params.schedule_id}' not found after booking.`);
     return slot;

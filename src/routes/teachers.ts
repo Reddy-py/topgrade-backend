@@ -14,6 +14,7 @@ import { recordDomainEvent } from "../services/domainEventService.js";
 import { logEmail, statusFromDispatch } from "../services/emailLog.js";
 import { instituteToday } from "../services/instituteTime.js";
 import { generateSequentialCode } from "../utils/idGenerator.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 const router = express.Router();
 
@@ -171,7 +172,7 @@ export const createTeacherHandler = async (req: express.Request, res: express.Re
   // Automatic Welcome & Credentials Email Dispatch to Teacher and Admin
   try {
     const portalUrl = (parseEnv("FRONTEND_URL", "https://topgrade-vert.vercel.app")!).replace(/\/+$/, "");
-    const adminEmail = parseEnv("ADMIN_EMAIL", "tglbiz101@gmail.com")!;
+    const adminEmail = getPrimaryAdminEmail();
     const teacherWelcomeMsg =
       `Dear ${newTeacher.name},\n\n` +
       `Welcome to TopGrade Learning Faculty! Your instructor account has been created by the Administrator.\n\n` +
@@ -411,7 +412,7 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
     payload: updateRow
   });
 
-  // Requirement 3: Every time a teacher is updated, send email to Teacher and Admin with details of what changed
+  // Requirement 3 / Event Rule #2: Every time any teacher field is updated, send email to Teacher (if real) and Admin with skip logging
   const teacherFields: Array<{ label: string; key: string }> = [
     { label: "Full Name", key: "name" },
     { label: "Email Address", key: "email" },
@@ -421,14 +422,26 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
     { label: "Specialization", key: "specialization" },
     { label: "Experience", key: "experience" },
     { label: "Joining Date", key: "joining_date" },
+    { label: "Salary", key: "salary" },
     { label: "Status", key: "status" },
     { label: "Working Days", key: "working_days_count" },
+    { label: "Availability Days", key: "availability_days" },
+    { label: "Availability Slots", key: "availability_slots" },
+    { label: "Photo URL", key: "photo_url" },
+    { label: "Resume URL", key: "resume_url" },
+    { label: "Qualification Certificate URL", key: "qualification_certificate_url" },
   ];
+
+  const stringifyTeacherVal = (v: unknown): string => {
+    if (v === undefined || v === null) return "";
+    if (Array.isArray(v) || typeof v === "object") return JSON.stringify(v);
+    return String(v).trim();
+  };
 
   const changes: Array<{ label: string; before: string; after: string }> = [];
   for (const f of teacherFields) {
-    const b = String(currentTeacher?.[f.key] ?? "").trim();
-    const a = String(updatedTeacher?.[f.key] ?? "").trim();
+    const b = stringifyTeacherVal(currentTeacher?.[f.key]);
+    const a = stringifyTeacherVal(updatedTeacher?.[f.key]);
     if (b.toLowerCase() !== a.toLowerCase() && (b || a)) {
       changes.push({ label: f.label, before: b || "(empty)", after: a || "(empty)" });
     }
@@ -436,9 +449,10 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
 
   if (changes.length > 0) {
     const today = instituteToday();
-    const adminEmail = process.env.ADMIN_EMAIL || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     const teacherName = updatedTeacher.name || currentTeacher?.name || "Faculty Member";
     const teacherEmail = updatedTeacher.email || currentTeacher?.email;
+    const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
 
     const listHtml = `
       <ul style="margin:8px 0;padding-left:20px;line-height:1.6;">
@@ -448,7 +462,7 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
     const message = `Faculty profile for <strong>${teacherName}</strong> was updated on ${today}.<br><br><strong>Changes recorded:</strong><br>${listHtml}<br>If you did not request or expect these changes, please review the faculty directory in the portal.`;
     const subject = `Faculty Profile Updated: ${teacherName}`;
 
-    // 1. Dispatch to Teacher
+    // 1. Dispatch to Teacher (skip + log if missing/placeholder)
     if (teacherEmail && isRealEmail(teacherEmail)) {
       void dispatchMultiChannelNotification({
         eventType: "TEACHER_ASSIGNMENT",
@@ -456,8 +470,10 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
         message,
         recipients: [{ role: "TEACHER", email: teacherEmail, name: teacherName, phone: updatedTeacher.phone || "" }]
       }).then(res => {
-        void logEmail("TEACHER_UPDATED", teacherId, today, [teacherEmail], subject, statusFromDispatch(res), res.failures.join("; ") || undefined, message);
+        void logEmail("TEACHER_UPDATED", teacherId, today, [teacherEmail], subject, statusFromDispatch(res), res.failures.join("; ") || undefined, message, { changedFields: changes.map(c => c.label) });
       }).catch(err => console.warn("Notice dispatching teacher update email:", err?.message));
+    } else {
+      skippedRecipients.push({ role: "TEACHER", name: teacherName, email: teacherEmail || "", reason: "No real teacher email on file" });
     }
 
     // 2. Dispatch to Admin
@@ -468,7 +484,7 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
         message: `Administrator Copy:<br><br>${message}`,
         recipients: [{ role: "ADMIN", email: adminEmail, name: "Administrator", phone: "" }]
       }).then(res => {
-        void logEmail("TEACHER_UPDATED", teacherId, today, [adminEmail], `[ADMIN ALERT] ${subject}`, statusFromDispatch(res), res.failures.join("; ") || undefined, message);
+        void logEmail("TEACHER_UPDATED", teacherId, today, [adminEmail], `[ADMIN ALERT] ${subject}`, statusFromDispatch(res), res.failures.join("; ") || undefined, message, { ...(skippedRecipients.length > 0 ? { skippedRecipients } : {}), changedFields: changes.map(c => c.label) });
       }).catch(err => console.warn("Notice dispatching admin teacher update email:", err?.message));
     }
   }
@@ -535,7 +551,7 @@ export const deleteTeacherHandler = async (req: express.Request, res: express.Re
       recipients: [
         {
           role: "ADMIN",
-          email: process.env.ADMIN_ALERT_EMAIL || "admin@topgradelearning.com",
+          email: getPrimaryAdminEmail(),
           name: "Administrator"
         }
       ],
@@ -611,18 +627,21 @@ router.post("/assign-course", authenticateJwt, authorizePermission("teachers.edi
       .eq("id", targetTeacher.id);
   }
 
-  const teacherEmailTarget = teacherEmail || targetTeacher?.email || "teacher@topgrade.edu";
-  const adminEmail = process.env.ADMIN_EMAIL || "tglbiz101@gmail.com";
+  const teacherEmailTarget = teacherEmail || targetTeacher?.email || "";
+  const adminEmail = getPrimaryAdminEmail();
+  const assignRecipients: Array<{ role: "TEACHER" | "ADMIN"; email: string; name: string }> = [
+    { role: "ADMIN", email: adminEmail, name: "Administrator" }
+  ];
+  if (isRealEmail(teacherEmailTarget)) {
+    assignRecipients.unshift({ role: "TEACHER", email: teacherEmailTarget, name: teacherName });
+  }
 
   try {
     await dispatchMultiChannelNotification({
       eventType: "TEACHER_ASSIGNMENT",
       subject: `📚 Course Assignment: ${courseName} — Response Required`,
       message: `Dear ${teacherName},\n\nYou have been assigned to teach: ${courseName}.\n\nAssigned Weekly Sessions: ${sessionsToAdd}\nCurrent Workload: ${updatedAssigned} / ${maxWeekly} sessions/week.\n\nPlease confirm your availability and accept this course assignment.\n\nBest Regards,\nTopGrade Learning Administration`,
-      recipients: [
-        { role: "TEACHER", email: teacherEmailTarget, name: teacherName },
-        { role: "ADMIN", email: adminEmail, name: "Administrator" }
-      ]
+      recipients: assignRecipients
     });
   } catch (emailErr) {
     console.warn("Notice: Course assignment notification error:", emailErr);
@@ -646,7 +665,7 @@ router.post("/respond-course/:courseId", authenticateJwt, requireRoles("TEACHER"
   const { courseId } = req.params;
   const { teacherId, teacherName, action, courseName } = req.body;
 
-  const adminEmail = process.env.ADMIN_EMAIL || "tglbiz101@gmail.com";
+  const adminEmail = getPrimaryAdminEmail();
   try {
     await dispatchMultiChannelNotification({
       eventType: "TEACHER_ASSIGNMENT",
@@ -703,7 +722,7 @@ router.post("/onboarding-waiver", authenticateJwt, requireRoles("TEACHER"), asyn
       photo_waiver_signed_at: new Date().toISOString()
     }).or(`id.eq.${teacherId},teacher_id_code.eq.${teacherId}`);
 
-    const adminEmail = process.env.ADMIN_EMAIL || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     await dispatchMultiChannelNotification({
       eventType: "TEACHER_ASSIGNMENT",
       subject: `📋 Faculty Compliance Update: ${teacherId} Submitted Documents & Photo Waiver`,

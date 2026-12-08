@@ -1,5 +1,7 @@
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { isRealEmail } from "../constants/domains.js";
 
 export interface ReceiptDataInput {
   receiptNumber: string;
@@ -141,18 +143,19 @@ export class ReceiptPdfService {
    * 2. Automated Confirmation Email Dispatcher with Receipt Attachment
    */
   public static async dispatchReceiptEmail(data: ReceiptDataInput): Promise<void> {
-    const adminEmail = process.env.ADMIN_EMAIL || process.env.GMAIL_SENDER_EMAIL || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     const receiptHtml = this.generateReceiptHtml(data);
 
     const recipients: Array<{ role: any; email: string; name: string }> = [
-      { role: "STUDENT", email: data.studentEmail || adminEmail, name: data.studentName },
       { role: "ADMIN", email: adminEmail, name: "System Administrator" }
     ];
 
-    const seenEmails = new Set<string>([
-      String(data.studentEmail || adminEmail).trim().toLowerCase(),
-      adminEmail.trim().toLowerCase(),
-    ]);
+    const seenEmails = new Set<string>([adminEmail.trim().toLowerCase()]);
+    if (isRealEmail(data.studentEmail)) {
+      const sEmail = data.studentEmail.trim();
+      seenEmails.add(sEmail.toLowerCase());
+      recipients.push({ role: "STUDENT", email: sEmail, name: data.studentName });
+    }
     const allParents = [
       ...(Array.isArray(data.parentEmails) ? data.parentEmails : []),
       ...(data.parentEmail ? [data.parentEmail] : []),

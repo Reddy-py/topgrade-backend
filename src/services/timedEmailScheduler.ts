@@ -7,6 +7,7 @@ import { getCachedInstituteSettings, instituteAddress } from "./instituteSetting
 import { resolveStudentElseParent, getAllParentEmails } from "./eventEmailService.js";
 import { normEmail } from "./studentAccounts.js";
 import { getInMemoryMonthlyNote } from "../routes/monthlyNotes.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -536,8 +537,7 @@ export class TimedEmailScheduler {
   public static async processAdminDailyDigest(todayStr: string, currentHour: number, force = false): Promise<boolean> {
     if (currentHour < 8 && !force) return false;
 
-    const settings = getCachedInstituteSettings();
-    const adminEmail = process.env.ADMIN_EMAIL || settings.support_email || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     const templateKey = "ADMIN_DAILY_DIGEST";
 
     const claimId = await claimEmail("ADMIN_DAILY_DIGEST", "system-admin-digest", todayStr, [adminEmail], "Daily Digest");
@@ -551,11 +551,25 @@ export class TimedEmailScheduler {
       ? `<ul>${newStudents.map((s: any) => `<li><strong>${escapeHtml(s.name)}</strong> (${escapeHtml(s.student_id_code || "N/A")}) &mdash; ${escapeHtml(s.program || "General")}</li>`).join("")}</ul>`
       : "<p style='color:#64748b;'>No new student registrations in the last 24 hours.</p>";
 
-    // 2. Absences
-    const { data: absences } = await supabaseAdmin.from("attendance_records").select("*, students(name), schedules(course_name)").eq("status", "ABSENT").gte("created_at", yesterdayIso);
-    const absencesSummary = (absences && absences.length > 0)
-      ? `<ul>${absences.map((a: any) => `<li><strong>${escapeHtml(a.students?.name || a.student_id)}</strong> in ${escapeHtml(a.schedules?.course_name || "Class")} &mdash; ${escapeHtml(a.remarks || "No remark")}</li>`).join("")}</ul>`
-      : "<p style='color:#16a34a;'>Zero recorded absences in the last 24 hours.</p>";
+    // 2. Daily Attendance Marks (ALL Present + Absent from canonical attendance table)
+    const { data: dailyAttendanceRows } = await supabaseAdmin
+      .from("attendance")
+      .select("*, students(name), schedules(course_name)")
+      .gte("created_at", yesterdayIso)
+      .order("created_at", { ascending: false });
+
+    const attList = (dailyAttendanceRows || []) as any[];
+    const presentMarks = attList.filter(a => ["PRESENT", "LATE"].includes(String(a.status || "").toUpperCase()));
+    const absentMarks = attList.filter(a => String(a.status || "").toUpperCase() === "ABSENT");
+
+    const absencesSummary = attList.length > 0
+      ? `<p><strong>Daily Attendance Summary:</strong> ${presentMarks.length} Present &bull; ${absentMarks.length} Absent (${attList.length} total marks)</p>` +
+        `<ul>${attList.map((a: any) => {
+          const st = String(a.status || "").toUpperCase();
+          const color = st === "ABSENT" ? "#dc2626" : "#16a34a";
+          return `<li><strong style='color:${color};'>[${escapeHtml(st)}]</strong> <strong>${escapeHtml(a.students?.name || a.student_name || a.student_id)}</strong> in ${escapeHtml(a.schedules?.course_name || a.course_name || "Class")} (${escapeHtml(a.date || todayStr)})${a.remarks ? ` &mdash; ${escapeHtml(a.remarks)}` : ""}</li>`;
+        }).join("")}</ul>`
+      : "<p style='color:#64748b;'>No attendance marks recorded in the last 24 hours.</p>";
 
     // 3. Low hours
     const { data: lowWallets } = await supabaseAdmin.from("token_wallets").select("*, students(name)").lte("balance", 2);

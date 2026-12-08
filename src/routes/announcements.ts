@@ -5,6 +5,9 @@ import { broadcastAnnouncement, type BroadcastAnnouncementInput } from "../servi
 import { supabaseAdmin } from "../supabase.js";
 import { isRealEmail } from "../constants/domains.js";
 import { recordDomainEvent } from "../services/domainEventService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { logEmail } from "../services/emailLog.js";
+import { instituteToday } from "../services/instituteTime.js";
 
 const router = Router();
 
@@ -14,14 +17,27 @@ const router = Router();
 async function resolveAudienceRecipients(
   audience: string,
   customEmail?: string,
-  targetFilter?: string
-): Promise<Array<{ email: string; name: string; role: string }>> {
+  targetFilter?: string,
+  customEmails?: string[]
+): Promise<{
+  deliverable: Array<{ email: string; name: string; role: string }>;
+  skipped: Array<{ role: string; name?: string; email?: string; reason: string }>;
+}> {
   const result: Array<{ email: string; name: string; role: string }> = [];
+  const skipped: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
   const seenEmails = new Set<string>();
 
-  const add = (email: string, name: string, role: string) => {
+  const add = (email: string | null | undefined, name: string, role: string) => {
     const norm = String(email || "").trim().toLowerCase();
-    if (isRealEmail(norm) && !seenEmails.has(norm)) {
+    if (!norm) {
+      skipped.push({ role, name, reason: "No email on file" });
+      return;
+    }
+    if (!isRealEmail(norm)) {
+      skipped.push({ role, name, email: norm, reason: "Placeholder or non-deliverable email" });
+      return;
+    }
+    if (!seenEmails.has(norm)) {
       seenEmails.add(norm);
       result.push({ email: norm, name: name || norm, role });
     }
@@ -29,13 +45,20 @@ async function resolveAudienceRecipients(
 
   const aud = String(audience || "").toUpperCase();
 
-  // 1. Custom Single Email
-  if (aud === "CUSTOM_EMAIL" || aud === "SINGLE_EMAIL" || aud === "CUSTOM") {
-    const raw = (customEmail || targetFilter || "").trim();
-    if (raw && raw.includes("@")) {
-      add(raw, "Direct Recipient", "CUSTOM");
+  // 1. Custom Single Email or Hand-Picked Multi-Select List
+  if (aud === "CUSTOM_EMAIL" || aud === "SINGLE_EMAIL" || aud === "CUSTOM" || aud === "CUSTOM_LIST") {
+    const rawList: string[] = [];
+    if (Array.isArray(customEmails)) {
+      rawList.push(...customEmails.map(e => String(e || "").trim()));
     }
-    return result;
+    const rawStr = (customEmail || targetFilter || "").trim();
+    if (rawStr) {
+      rawList.push(...rawStr.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean));
+    }
+    for (const candidate of rawList) {
+      add(candidate, "Selected Recipient", "CUSTOM");
+    }
+    return { deliverable: result, skipped };
   }
 
   // 2. Teachers
@@ -46,7 +69,7 @@ async function resolveAudienceRecipients(
       .in("status", ["Active", "ACTIVE", "active"]);
 
     for (const t of teachers || []) {
-      if (t.email) add(t.email, t.name || "Faculty Member", "TEACHER");
+      add(t.email, t.name || "Faculty Member", "TEACHER");
     }
   }
 
@@ -69,35 +92,76 @@ async function resolveAudienceRecipients(
     const { data: students } = await q;
 
     for (const s of students || []) {
-      // Student email
       if (aud === "ALL_STUDENTS" || aud === "STUDENTS" || aud === "EVERYONE" || aud === "ALL") {
-        if (s.email) add(s.email, s.name || "Student", "STUDENT");
+        add(s.email, s.name || "Student", "STUDENT");
       }
-      // Parent emails
       if (aud === "ALL_PARENTS" || aud === "PARENTS" || aud === "EVERYONE" || aud === "ALL" || aud === "PROGRAM") {
-        if (Array.isArray(s.parent_emails)) {
-          for (const pe of s.parent_emails) {
-            if (pe) add(pe, `Parent of ${s.name || "Student"}`, "PARENT");
+        const pEmails = Array.isArray(s.parent_emails) ? s.parent_emails : [];
+        if (pEmails.length === 0) {
+          skipped.push({ role: "PARENT", name: `Parent of ${s.name || "Student"}`, reason: "No parent email on file" });
+        } else {
+          for (const pe of pEmails) {
+            add(pe, `Parent of ${s.name || "Student"}`, "PARENT");
           }
         }
       }
     }
   }
 
-  // 4. Admins
+  // 4. Standardized Single Admin Email
   if (aud === "ADMINS" || aud === "EVERYONE" || aud === "ALL") {
-    const { data: admins } = await supabaseAdmin
-      .from("profiles")
-      .select("email, full_name, role")
-      .in("role", ["ADMIN", "SUPER_ADMIN", "DIRECTOR"]);
-
-    for (const a of admins || []) {
-      if (a.email) add(a.email, a.full_name || "Admin", "ADMIN");
-    }
+    add(getPrimaryAdminEmail(), "System Administrator", "ADMIN");
   }
 
-  return result;
+  return { deliverable: result, skipped };
 }
+
+/**
+ * GET /api/emails/announcements/directory
+ * Returns deliverable email contacts grouped cleanly so admin can hand-pick a custom list.
+ */
+router.get("/directory", async (req: Request, res: Response): Promise<any> => {
+  try {
+    const authReq = req as AuthenticatedRequest;
+    if (authReq.user?.role !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only administrators can browse the announcement directory." });
+    }
+
+    const [{ data: teachers }, { data: students }] = await Promise.all([
+      supabaseAdmin.from("teachers").select("id, name, email, status"),
+      supabaseAdmin.from("students").select("id, name, email, parent_emails, grade, status")
+    ]);
+
+    const entries: Array<{ id: string; role: "STUDENT" | "PARENT" | "TEACHER"; name: string; email: string; detail?: string }> = [];
+    const seen = new Set<string>();
+
+    for (const t of (teachers || []) as any[]) {
+      const clean = String(t.email || "").trim().toLowerCase();
+      if (isRealEmail(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        entries.push({ id: `tch-${t.id}`, role: "TEACHER", name: t.name || "Teacher", email: clean });
+      }
+    }
+    for (const s of (students || []) as any[]) {
+      const sEmail = String(s.email || "").trim().toLowerCase();
+      if (isRealEmail(sEmail) && !seen.has(sEmail)) {
+        seen.add(sEmail);
+        entries.push({ id: `stu-${s.id}`, role: "STUDENT", name: s.name || "Student", email: sEmail, ...(s.grade ? { detail: s.grade } : {}) });
+      }
+      for (const pe of (s.parent_emails || []) as string[]) {
+        const pClean = String(pe || "").trim().toLowerCase();
+        if (isRealEmail(pClean) && !seen.has(pClean)) {
+          seen.add(pClean);
+          entries.push({ id: `par-${s.id}-${pClean}`, role: "PARENT", name: `Parent of ${s.name || "Student"}`, email: pClean });
+        }
+      }
+    }
+
+    return res.json({ success: true, count: entries.length, directory: entries });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to load directory." });
+  }
+});
 
 /**
  * POST /api/emails/announcements/preview
@@ -105,8 +169,8 @@ async function resolveAudienceRecipients(
  */
 router.post("/preview", async (req: Request, res: Response): Promise<any> => {
   try {
-    const { audience, customEmail, targetFilter } = req.body || {};
-    const recipients = await resolveAudienceRecipients(audience, customEmail, targetFilter);
+    const { audience, customEmail, targetFilter, customEmails } = req.body || {};
+    const { deliverable: recipients, skipped } = await resolveAudienceRecipients(audience, customEmail, targetFilter, customEmails);
 
     // Group counts by role
     const groupedCounts: Record<string, number> = {};
@@ -117,6 +181,7 @@ router.post("/preview", async (req: Request, res: Response): Promise<any> => {
     return res.json({
       success: true,
       totalCount: recipients.length,
+      skippedCount: skipped.length,
       groupedCounts,
       recipients: recipients.slice(0, 100) // preview first 100
     });
@@ -137,7 +202,7 @@ router.post("/", async (req: Request, res: Response): Promise<any> => {
       return res.status(403).json({ success: false, message: "Only administrators can broadcast announcements." });
     }
 
-    const { title, body, audience, targetFilter, customEmail, isTest } = req.body || {};
+    const { title, body, audience, targetFilter, customEmail, customEmails, isTest } = req.body || {};
 
     if (!title || !title.trim()) {
       return res.status(400).json({ success: false, message: "Announcement title is required." });
@@ -148,17 +213,21 @@ router.post("/", async (req: Request, res: Response): Promise<any> => {
 
     const effectiveTargetFilter = (customEmail || targetFilter ? String(customEmail || targetFilter).trim() : undefined);
     const resolvedAudience = String(audience || "CUSTOM_EMAIL").toUpperCase();
+    const hasCustomArray = Array.isArray(customEmails) && customEmails.length > 0;
 
-    if ((resolvedAudience === "CUSTOM_EMAIL" || resolvedAudience === "SINGLE_EMAIL" || resolvedAudience === "CUSTOM") && (!effectiveTargetFilter || !effectiveTargetFilter.includes("@"))) {
+    if ((resolvedAudience === "CUSTOM_EMAIL" || resolvedAudience === "SINGLE_EMAIL" || resolvedAudience === "CUSTOM") && !hasCustomArray && (!effectiveTargetFilter || !effectiveTargetFilter.includes("@"))) {
       return res.status(400).json({
         success: false,
-        message: "A valid recipient email address is required for custom single email announcements."
+        message: "At least one valid recipient email address is required for custom announcements."
       });
     }
 
-    const recipients = await resolveAudienceRecipients(resolvedAudience, effectiveTargetFilter, effectiveTargetFilter);
+    const { deliverable: recipients, skipped } = await resolveAudienceRecipients(resolvedAudience, effectiveTargetFilter, effectiveTargetFilter, customEmails);
 
     if (recipients.length === 0) {
+      if (skipped.length > 0) {
+        await logEmail("ANNOUNCEMENT", title.slice(0, 50), instituteToday(), [], title.trim(), "sent", undefined, body.trim(), { skippedRecipients: skipped });
+      }
       return res.status(400).json({
         success: false,
         message: "No valid deliverable recipients found for the selected audience."
@@ -238,11 +307,12 @@ router.post("/", async (req: Request, res: Response): Promise<any> => {
 
     return res.json({
       success: true,
-      message: `Announcement broadcast complete. Dispatched to ${result.sentCount} recipient(s). ${result.skippedUnsubscribed} skipped due to unsubscribe preference.`,
+      message: `Announcement broadcast complete. Dispatched to ${result.sentCount} recipient(s). ${result.skippedUnsubscribed} skipped (unsubscribed)${skipped.length ? `, ${skipped.length} skipped (no real email)` : ""}.`,
       stats: {
         totalRecipients: result.totalRecipients,
         sentCount: result.sentCount,
-        skippedUnsubscribed: result.skippedUnsubscribed
+        skippedUnsubscribed: result.skippedUnsubscribed,
+        skippedMissingEmail: skipped.length
       }
     });
   } catch (err: any) {

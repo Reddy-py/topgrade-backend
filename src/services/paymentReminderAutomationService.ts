@@ -4,6 +4,7 @@ import {
   isAutomationEnabled,
   getAdminNotificationEmails,
 } from "./instituteSettingsService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 import {
   recordAutomationPreview,
   claimAutomationAction,
@@ -192,7 +193,7 @@ Payment Details:
 
 How to Pay via Zelle:
 1. Open your banking app and select Zelle.
-2. Send to recipient: ${settings.zelle_recipient_name || "Top Grade Learning LLC"} (${settings.zelle_email || "billing@topgradelearning.com"}).
+2. Send to recipient: ${settings.zelle_recipient_name || "Top Grade Learning LLC"} (${settings.zelle_email && settings.zelle_email !== "billing@topgradelearning.com" ? settings.zelle_email : getPrimaryAdminEmail()}).
 3. IMPORTANT: Enter reference code ${req.referenceCode} in the payment memo.
 4. Mark payment as sent on your student portal: ${process.env.FRONTEND_URL || "https://topgrade-vert.vercel.app"}/app/fees
 

@@ -7,7 +7,7 @@ import { renderTemplate } from "./emailTemplateService.js";
 import { logEmail, statusFromDispatch } from "./emailLog.js";
 import { instituteToday } from "./instituteTime.js";
 import { isPlaceholderEmail, isRealEmail } from "../constants/domains.js";
-import { parseEnv } from "../utils/parseEnv.js";
+import { getPrimaryAdminEmail, getSmtpSenderEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
 export { emailFooter } from "./instituteSettingsService.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -67,7 +67,7 @@ function getTransporter(): { transporter: any; gmailUser: string } {
     return { transporter: null, gmailUser: "simulated-mailer@topgrade.edu" };
   }
   dotenv.config({ path: backendEnvPath });
-  const gmailUser = (process.env.GMAIL_USER || process.env.GMAIL_SENDER_EMAIL || "tglbiz101@gmail.com").trim();
+  const gmailUser = getSmtpSenderEmail();
   const gmailPass = (process.env.GMAIL_APP_PASSWORD || "").trim();
   const cleanPass = gmailPass.replace(/\s+/g, "");
 
@@ -187,6 +187,7 @@ export interface DispatchResult {
   failed: number;            // Gmail refused or was unreachable
   simulated: number;         // no Gmail configured (development)
   failures: string[];
+  skippedRecipients?: Array<{ role: string; name?: string; email?: string; reason: string }>;
 }
 
 export async function dispatchMultiChannelNotification(payload: NotificationPayload): Promise<DispatchResult> {
@@ -195,18 +196,25 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
   let failed = 0;
   let simulated = 0;
   const failures: string[] = [];
-  const { transporter, gmailUser } = getTransporter();
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
+  const { transporter } = getTransporter();
 
   for (const recipient of payload.recipients) {
-    let emailTarget = recipient.email;
-    if (emailTarget && (emailTarget.toLowerCase() === "admin@topgrade.edu" || emailTarget.endsWith("@topgrade.edu"))) {
-      emailTarget = parseEnv("ADMIN_EMAIL", "tglbiz101@gmail.com")!;
-    } else if (isPlaceholderEmail(emailTarget)) {
-      simulated++;
-      dispatchedLogs.push(`[SIMULATED-PLACEHOLDER] Skipped dispatch to placeholder address ${recipient.email}`);
+    const emailTarget = String(recipient.email || "").trim();
+    if (!emailTarget) {
+      skippedRecipients.push({ role: recipient.role, ...(recipient.name ? { name: recipient.name } : {}), reason: "Missing email on file" });
+      dispatchedLogs.push(`[SKIPPED-NO-EMAIL] Skipped ${recipient.role} (${recipient.name || "Unknown"}) — no email on file`);
       continue;
-    } else if (!emailTarget) {
-      emailTarget = parseEnv("ADMIN_EMAIL", "tglbiz101@gmail.com")!;
+    }
+    if (isNonDeliverableAdminAlias(emailTarget)) {
+      skippedRecipients.push({ role: recipient.role, ...(recipient.name ? { name: recipient.name } : {}), email: emailTarget, reason: "Login-only @topgrade.edu alias (not a deliverable inbox)" });
+      dispatchedLogs.push(`[SKIPPED-ALIAS] Blocked dispatch to non-deliverable login alias ${emailTarget}`);
+      continue;
+    }
+    if (isPlaceholderEmail(emailTarget) || !isRealEmail(emailTarget)) {
+      skippedRecipients.push({ role: recipient.role, ...(recipient.name ? { name: recipient.name } : {}), email: emailTarget, reason: "Placeholder or invalid email address" });
+      dispatchedLogs.push(`[SKIPPED-PLACEHOLDER] Skipped dispatch to placeholder/invalid address ${emailTarget}`);
+      continue;
     }
 
     const phoneTarget = recipient.phone || "";
@@ -215,7 +223,7 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
     // Real Gmail Send if Transporter configured
     if (transporter && emailTarget) {
       try {
-        const senderAddress = process.env.GMAIL_SENDER_EMAIL || "tglbiz101@gmail.com";
+        const senderAddress = getSmtpSenderEmail();
         const isRawHtml = (payload.message || "").trim().startsWith("<");
         let htmlContent = isRawHtml ? payload.message : buildHtmlEmailTemplate(
           payload.subject,
@@ -295,7 +303,7 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
     }
   }
 
-  return { success: failed === 0, dispatchedLogs, sent, failed, simulated, failures };
+  return { success: failed === 0, dispatchedLogs, sent, failed, simulated, failures, ...(skippedRecipients.length > 0 ? { skippedRecipients } : {}) };
 }
 
 /**
@@ -380,30 +388,68 @@ export async function sendDailyAttendanceRollCallEmail(params: {
   }
 
   const resolvedRecipients: Array<{ role: "STUDENT" | "PARENT"; email: string; name: string }> = [];
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
   const seen = new Set<string>();
   const addRec = (role: "STUDENT" | "PARENT", email?: string | null, name?: string) => {
     const clean = String(email || "").trim();
-    if (!isRealEmail(clean)) return;
+    const label = name || (role === "STUDENT" ? params.studentName : `Parent of ${params.studentName}`);
+    if (!clean) {
+      skippedRecipients.push({ role, name: label, reason: "Missing email on file" });
+      return;
+    }
+    if (!isRealEmail(clean)) {
+      skippedRecipients.push({ role, name: label, email: clean, reason: "Placeholder or non-deliverable email" });
+      return;
+    }
     const key = clean.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
     resolvedRecipients.push({
       role,
       email: clean,
-      name: name || (role === "STUDENT" ? params.studentName : `Parent of ${params.studentName}`),
+      name: label,
     });
   };
 
   for (const r of params.recipients || []) {
     addRec(r.role, r.email, r.name);
   }
-  addRec("STUDENT", params.studentEmail, params.studentName);
-  addRec("PARENT", params.parentEmail);
-  for (const pe of params.parentEmails || []) {
-    addRec("PARENT", pe);
+  if (!params.recipients || params.recipients.length === 0) {
+    addRec("STUDENT", params.studentEmail, params.studentName);
+    if (params.parentEmail) addRec("PARENT", params.parentEmail);
+    for (const pe of params.parentEmails || []) {
+      addRec("PARENT", pe);
+    }
+    if ((!params.parentEmails || params.parentEmails.length === 0) && !params.parentEmail) {
+      skippedRecipients.push({ role: "PARENT", name: `Parent of ${params.studentName}`, reason: "Missing parent email on file" });
+    }
+  } else {
+    if (params.studentEmail !== undefined) addRec("STUDENT", params.studentEmail, params.studentName);
+    if (params.parentEmail) addRec("PARENT", params.parentEmail);
+    for (const pe of params.parentEmails || []) {
+      addRec("PARENT", pe);
+    }
   }
 
-  if (resolvedRecipients.length === 0) return false;
+  if (resolvedRecipients.length === 0) {
+    await logEmail(
+      "ATTENDANCE_DAILY",
+      params.studentName,
+      params.date || instituteToday(),
+      [],
+      subject,
+      "skipped",
+      "No deliverable student or parent email on file",
+      message,
+      {
+        skippedRecipients,
+        courseName: params.courseName,
+        status: normStatus,
+        attendancePercentage: params.attendancePercentage
+      }
+    );
+    return false;
+  }
 
   const result = await dispatchMultiChannelNotification({
     eventType: "ATTENDANCE_ALERT",
@@ -413,6 +459,8 @@ export async function sendDailyAttendanceRollCallEmail(params: {
     recipients: resolvedRecipients
   });
 
+  const combinedSkipped = [...skippedRecipients, ...(result.skippedRecipients || [])];
+
   await logEmail(
     "ATTENDANCE_DAILY",
     params.studentName,
@@ -421,7 +469,13 @@ export async function sendDailyAttendanceRollCallEmail(params: {
     subject,
     statusFromDispatch(result),
     result.failures.join("; ") || undefined,
-    message
+    message,
+    {
+      courseName: params.courseName,
+      status: normStatus,
+      attendancePercentage: params.attendancePercentage,
+      ...(combinedSkipped.length > 0 ? { skippedRecipients: combinedSkipped } : {})
+    }
   );
 
   return result.success;
@@ -518,7 +572,7 @@ export async function sendPaymentConfirmationReceiptEmail(params: {
     `• Transaction / Reference ID: ${params.transactionId}\n` +
     `• Timestamp: ${nowStr}\n\n` +
     `Class Hour Consumption Policy: Each time ${params.studentName} is marked PRESENT during roll call, 1 hour is deducted. An automated low-quota alert will notify you when the hour balance falls to 2 or fewer hours.\n\n` +
-    `Warm regards,\nTop Grade Learning Accounts Division\ntglbiz101@gmail.com`;
+    `Warm regards,\nTop Grade Learning Accounts Division\n${getPrimaryAdminEmail()}`;
 
   const result = await dispatchMultiChannelNotification({
     eventType: "PAYMENT_COMPLETED",
@@ -537,7 +591,7 @@ export async function sendPaymentConfirmationReceiptEmail(params: {
 }
 
 /**
- * Completed Class Attendance Roster Report Email dispatched to BOTH the Teacher and Admin email.
+ * Completed Class Attendance Roster Report Email dispatched to the course Teacher (Admin gets daily digest).
  */
 export async function sendCompletedClassAttendanceReportEmail(params: {
   courseName: string;
@@ -564,31 +618,25 @@ export async function sendCompletedClassAttendanceReportEmail(params: {
   const ratePct = totalCount > 0 ? Math.round((presentCount / totalCount) * 100) : 0;
 
   const recipients: Array<{ role: "TEACHER" | "ADMIN"; email: string; name: string }> = [];
-  const seen = new Set<string>();
-
   if (isRealEmail(params.teacherEmail)) {
     const tClean = String(params.teacherEmail).trim();
-    seen.add(tClean.toLowerCase());
     recipients.push({ role: "TEACHER", email: tClean, name: params.teacherName || "Course Instructor" });
   }
 
-  let adminEmails: string[] = [];
-  try {
-    adminEmails = await getAdminNotificationEmails();
-  } catch {}
-  if (adminEmails.length === 0) {
-    const fallbackAdmin = (process.env.ADMIN_EMAIL || process.env.GMAIL_SENDER_EMAIL || "tglbiz101@gmail.com").trim();
-    if (fallbackAdmin) adminEmails = [fallbackAdmin];
+  if (recipients.length === 0) {
+    await logEmail(
+      "ATTENDANCE_CLASS_REPORT",
+      params.courseName,
+      params.date || instituteToday(),
+      [],
+      `Class Attendance Logged (Digest): ${params.courseName} — ${params.date}`,
+      "sent",
+      undefined,
+      `Teacher email missing/skipped; class summary (${presentCount}/${totalCount} present) recorded for daily admin digest.`,
+      { skippedRecipients: [{ role: "TEACHER", name: params.teacherName || "Instructor", reason: "No real teacher email on file" }], digestOnlyForAdmin: true }
+    );
+    return false;
   }
-  for (const ae of adminEmails) {
-    const clean = String(ae || "").trim();
-    if (!clean || !clean.includes("@")) continue;
-    if (seen.has(clean.toLowerCase())) continue;
-    seen.add(clean.toLowerCase());
-    recipients.push({ role: "ADMIN", email: clean, name: "System Administrator" });
-  }
-
-  if (recipients.length === 0) return false;
 
   const subject = `📋 Class Attendance Report: ${params.courseName} — ${params.date} (${presentCount}/${totalCount} Present)`;
   const tableRowsHtml = rows.map((r, i) => {

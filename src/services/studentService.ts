@@ -6,6 +6,83 @@ import { sendExamGoodLuckWishes, sendBirthdayGreetings } from "./automatedEmailS
 import { supabaseAdmin } from "../supabase.js";
 import { recordDomainEvent } from "./domainEventService.js";
 import { generateSequentialCode } from "../utils/idGenerator.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { isRealEmail } from "../constants/domains.js";
+
+export function computeStudentProfileCompleteness(student: {
+  firstName?: string | undefined;
+  lastName?: string | undefined;
+  fullName?: string | undefined;
+  dob?: string | undefined;
+  grade?: string | undefined;
+  school?: string | undefined;
+  email?: string | undefined;
+  studentEmails?: string[] | undefined;
+  parentEmails?: string[] | undefined;
+  studentPhones?: string[] | undefined;
+  parentPhones?: string[] | undefined;
+  primaryMobile?: string | undefined;
+  residentialAddress?: string | undefined;
+  studentAddress?: string | undefined;
+  addressLine1?: string | undefined;
+  _rawMissingDob?: boolean | undefined;
+  _rawMissingGrade?: boolean | undefined;
+  _rawMissingSchool?: boolean | undefined;
+}): { profileIncomplete: boolean; missingFields: string[] } {
+  const missing: string[] = [];
+
+  const fullParts = String(student.fullName || "").trim().split(/\s+/).filter(Boolean);
+  const first = String(student.firstName || fullParts[0] || "").trim();
+  const last = String(student.lastName || fullParts.slice(1).join(" ") || "").trim();
+
+  if (!first || first.toLowerCase() === "student") missing.push("First Name");
+  if (!last) missing.push("Last Name");
+
+  const dobVal = String(student.dob || "").trim();
+  if (student._rawMissingDob || !dobVal || dobVal === "—") {
+    missing.push("Date of Birth");
+  }
+
+  const gradeVal = String(student.grade || "").trim();
+  if (student._rawMissingGrade || !gradeVal || gradeVal === "—" || gradeVal.toUpperCase() === "N/A") {
+    missing.push("Grade");
+  }
+
+  const schoolVal = String(student.school || "").trim();
+  if (student._rawMissingSchool || !schoolVal || schoolVal === "—" || schoolVal.toUpperCase() === "N/A") {
+    missing.push("School");
+  }
+
+  const studentMailCandidates = [student.email, ...(student.studentEmails || [])].filter(Boolean) as string[];
+  if (!studentMailCandidates.some((e) => isRealEmail(e))) {
+    missing.push("Student Email");
+  }
+
+  const parentMailCandidates = (student.parentEmails || []).filter(Boolean);
+  if (!parentMailCandidates.some((e) => isRealEmail(e))) {
+    missing.push("Parent Email");
+  }
+
+  const phoneCandidates = [
+    student.primaryMobile,
+    ...(student.parentPhones || []),
+    ...(student.studentPhones || [])
+  ].filter(Boolean) as string[];
+  const hasRealPhone = phoneCandidates.some((p) => p.replace(/\D/g, "").length >= 7);
+  if (!hasRealPhone) {
+    missing.push("Phone Number");
+  }
+
+  const addrVal = String(student.residentialAddress || student.studentAddress || student.addressLine1 || "").trim();
+  if (!addrVal || addrVal === "—") {
+    missing.push("Residential Address");
+  }
+
+  return {
+    profileIncomplete: missing.length > 0,
+    missingFields: missing
+  };
+}
 
 export interface CourseAllocation {
   courseName: string;
@@ -199,6 +276,7 @@ export interface StudentFilterParams {
   maxHours?: number | undefined;
   feePlan?: string[] | undefined;
   paymentMethod?: string[] | undefined;
+  profileStatus?: string | undefined;
   sortBy?: string | undefined;
   sortOrder?: "asc" | "desc" | undefined;
   currentUser?: { id?: string | undefined; email?: string | undefined; role?: string | undefined; metadata?: any } | undefined;
@@ -311,6 +389,9 @@ export async function getStudentsService(params: StudentFilterParams) {
           feePlan: stored.feePlan || mapped.feePlan,
           paymentMethod: stored.paymentMethod || mapped.paymentMethod,
           password: undefined,
+          _rawMissingDob: !s.dob && !stored.dob && !existing?.dob,
+          _rawMissingGrade: !s.grade && !(s.nationality && String(s.nationality).includes("Grade")) && !stored.grade && !existing?.grade,
+          _rawMissingSchool: !rawSchool && !stored.school,
         };
       });
       const dbIdSet = new Set(data.map((d: any) => d.id));
@@ -438,11 +519,18 @@ export async function getStudentsService(params: StudentFilterParams) {
 
     const hoursLeft = walletMap.has(sid) ? walletMap.get(sid)! : (s.hoursLeft ?? 0);
     const attendedSessions = attendanceCountMap.has(sid) ? attendanceCountMap.get(sid)! : (s.attendedSessions ?? 0);
+    const completeness = computeStudentProfileCompleteness(s);
+    const cleanStudent = { ...s };
+    delete (cleanStudent as any)._rawMissingDob;
+    delete (cleanStudent as any)._rawMissingGrade;
+    delete (cleanStudent as any)._rawMissingSchool;
 
     return {
-      ...s,
+      ...cleanStudent,
       hoursLeft,
       attendedSessions,
+      profileIncomplete: completeness.profileIncomplete,
+      missingFields: completeness.missingFields,
       courses: Array.from(schedInfo.courses),
       categories: Array.from(schedInfo.categories),
       teacherNames: Array.from(schedInfo.teacherNames),
@@ -683,6 +771,16 @@ export async function getStudentsService(params: StudentFilterParams) {
     });
   }
 
+  const incompleteCount = students.filter(s => Boolean((s as any).profileIncomplete)).length;
+
+  // 16. Profile Completeness Filter
+  const profileStatus = String(params.profileStatus || "ALL").toUpperCase();
+  if (profileStatus === "INCOMPLETE") {
+    students = students.filter(s => Boolean((s as any).profileIncomplete));
+  } else if (profileStatus === "COMPLETE") {
+    students = students.filter(s => !(s as any).profileIncomplete);
+  }
+
   // Privacy rules
   const viewerRole = (user?.role || "").toUpperCase();
   students = students.map(s => {
@@ -730,6 +828,13 @@ export async function getStudentsService(params: StudentFilterParams) {
     } else if (sortBy === "studentCode") {
       valA = a.studentCode || "";
       valB = b.studentCode || "";
+    } else if (sortBy === "profileIncomplete") {
+      const missingA = Array.isArray((a as any).missingFields) ? (a as any).missingFields.length : 0;
+      const missingB = Array.isArray((b as any).missingFields) ? (b as any).missingFields.length : 0;
+      if (missingA !== missingB) {
+        return sortOrder === "desc" ? missingA - missingB : missingB - missingA;
+      }
+      return String(a.fullName || "").localeCompare(String(b.fullName || ""), undefined, { sensitivity: "base" });
     }
     if (typeof valA === "number" && typeof valB === "number") {
       return sortOrder === "desc" ? valB - valA : valA - valB;
@@ -746,6 +851,7 @@ export async function getStudentsService(params: StudentFilterParams) {
   return {
     success: true,
     total,
+    incompleteCount,
     page,
     limit,
     totalPages,
@@ -1125,7 +1231,7 @@ export async function createStudentService(payload: Partial<StudentDossier>) {
     // Student registration confirmation email
     await sendStudentAddedEmail(newStudent);
 
-    const adminEmail = process.env.ADMIN_EMAIL || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     await dispatchMultiChannelNotification({
       eventType: "ADMISSION_APPROVED",
       subject: `New student registered: ${newStudent.fullName} (${newStudent.studentCode})`,

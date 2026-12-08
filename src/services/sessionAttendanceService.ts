@@ -1,12 +1,12 @@
 import { markAttendance } from "./attendanceService.js";
-import type { AttendanceStatusEnum } from "./attendanceRepo.js";
+import { statsFor, type AttendanceStatusEnum } from "./attendanceRepo.js";
 import { instituteNow } from "./instituteTime.js";
 import { ScheduleDataService } from "./scheduleDataService.js";
 import { resolveTeacherIdentity } from "./teacherIdentity.js";
 import { dispatchMultiChannelNotification, sendCompletedClassAttendanceReportEmail } from "./notificationService.js";
 import { isRealEmail } from "../constants/domains.js";
 import { supabaseAdmin } from "../supabase.js";
-import { claimEmail, finishEmail } from "./emailLog.js";
+import { claimEmail, finishEmail, logEmail } from "./emailLog.js";
 import { getBalances } from "./tokenService.js";
 import { ScheduleSlotService } from "./scheduleSlotService.js";
 
@@ -446,19 +446,26 @@ export class SessionAttendanceService {
         tokensRemaining: hoursLeft,
       });
 
-      // Warning if student with 0 hours is marked present (hours owed)
-      if (attended && (saved.token.owed || hoursLeft <= 0)) {
-        warnings.push(`Warning: ${studentName} has ${hoursLeft} token(s) left.`);
-      } else if (saved.token.warning) {
-        warnings.push(`${studentName}: ${saved.token.warning}`);
-      }
+      // Per-course attendance percentage for Email Rule #8 (NEVER cross-course overall)
+      const courseStats = await statsFor(entry.studentId, {
+        courseId: slot.course_id,
+        courseName: slot.course_name
+      }).catch(() => ({ attendancePercentage: 100 }));
 
-      // Build recipients list: BOTH student email AND all valid parent emails
+      // Build recipients list: BOTH student email AND all valid parent emails, recording skipped reasons
       const recipientsList: Array<{ email: string; name: string; role: "STUDENT" | "PARENT" }> = [];
+      const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
       const seenEmails = new Set<string>();
       const addRec = (email: unknown, role: "STUDENT" | "PARENT", name: string) => {
         const clean = String(email || "").trim();
-        if (!clean || isPlaceholderEmail(clean)) return;
+        if (!clean) {
+          skippedRecipients.push({ role, name, reason: "Missing email on file" });
+          return;
+        }
+        if (isPlaceholderEmail(clean)) {
+          skippedRecipients.push({ role, name, email: clean, reason: "Placeholder or non-deliverable email" });
+          return;
+        }
         const key = clean.toLowerCase();
         if (seenEmails.has(key)) return;
         seenEmails.add(key);
@@ -466,37 +473,58 @@ export class SessionAttendanceService {
       };
 
       addRec(studentInfo?.email || entry.studentEmail, "STUDENT", studentName);
-      for (const pe of studentInfo?.parent_emails || []) {
-        addRec(pe, "PARENT", `Parent of ${studentName}`);
+      const rawParents = Array.isArray(studentInfo?.parent_emails) ? studentInfo.parent_emails : [];
+      if (rawParents.length === 0) {
+        skippedRecipients.push({ role: "PARENT", name: `Parent of ${studentName}`, reason: "Missing parent email on file" });
+      } else {
+        for (const pe of rawParents) {
+          addRec(pe, "PARENT", `Parent of ${studentName}`);
+        }
       }
 
-      // If valid real email(s) exist, dispatch automatic attendance email idempotently via email_log
-      if (recipientsList.length > 0) {
-        const claimKey = `${entry.studentId}:${slot.id}:${rollDate}:${status}${isCorrection ? ':corr' : ''}`;
-        const emailSubject = isCorrection
-          ? `[Corrected] Attendance Notice: ${slot.course_name}`
-          : `Attendance Notice: ${slot.course_name} (${status === "PRESENT" ? "Present" : "Absent"})`;
+      const claimKey = `${entry.studentId}:${slot.id}:${rollDate}:${status}${isCorrection ? ':corr' : ''}`;
+      const emailSubject = isCorrection
+        ? `[Corrected] Attendance Notice: ${slot.course_name}`
+        : `Attendance Notice: ${slot.course_name} (${status === "PRESENT" ? "Present" : "Absent"})`;
 
-        const statusCopy = status === "PRESENT"
-          ? `Present (Attended class • ${hoursLeft} course token(s) left)`
-          : `Absent (Marked absent • ${hoursLeft} course token(s) left)`;
+      const statusCopy = status === "PRESENT" ? "Present" : "Absent";
 
-        const emailMessage = isCorrection
-          ? `CORRECTION NOTICE: Attendance for ${studentName} in '${slot.course_name}' on ${rollDate} has been updated.\n\n` +
-            `• Class: ${slot.course_name}\n` +
-            `• Date & Time: ${rollDate} (${slot.time_slot})\n` +
-            `• Updated Status: ${statusCopy}\n` +
-            `• Course Tokens Remaining: ${hoursLeft} token(s)\n` +
-            (input.auditNote ? `• Audit Note: ${input.auditNote}\n` : "") +
-            `\nPlease contact the institute if you have any questions.`
-          : `Dear ${studentName} & Family,\n\nYour attendance for '${slot.course_name}' on ${rollDate} has been recorded.\n\n` +
-            `• Class: ${slot.course_name}\n` +
-            `• Date & Time: ${rollDate} (${slot.time_slot})\n` +
-            `• Status: ${statusCopy}\n` +
-            `• Course Tokens Remaining: ${hoursLeft} token(s)\n` +
-            `\nPlease contact the institute if you have any questions.`;
+      const emailMessage = isCorrection
+        ? `CORRECTION NOTICE: Attendance for ${studentName} in '${slot.course_name}' on ${rollDate} has been updated.\n\n` +
+          `• Course: ${slot.course_name}\n` +
+          `• Date & Time: ${rollDate} (${slot.time_slot})\n` +
+          `• Updated Status: ${statusCopy}\n` +
+          `• Attendance in ${slot.course_name}: ${courseStats.attendancePercentage}%\n` +
+          (input.auditNote ? `• Audit Note: ${input.auditNote}\n` : "") +
+          `\nPlease contact the institute if you have any questions.`
+        : `Dear ${studentName} & Family,\n\nAttendance for '${slot.course_name}' on ${rollDate} has been recorded.\n\n` +
+          `• Course: ${slot.course_name}\n` +
+          `• Date & Time: ${rollDate} (${slot.time_slot})\n` +
+          `• Status: ${statusCopy}\n` +
+          `• Attendance in ${slot.course_name}: ${courseStats.attendancePercentage}%\n` +
+          `\nPlease contact the institute if you have any questions.`;
 
-        // Claim in email_log to guarantee one email per student per class per date per status
+      if (recipientsList.length === 0) {
+        await logEmail(
+          "ATTENDANCE_DAILY",
+          claimKey,
+          rollDate,
+          [],
+          emailSubject,
+          "skipped",
+          "No deliverable student or parent email on file",
+          emailMessage.slice(0, 300),
+          {
+            scheduleId: slot.id,
+            courseId: slot.course_id,
+            courseName: slot.course_name,
+            studentId: entry.studentId,
+            status,
+            attendancePercentage: courseStats.attendancePercentage,
+            skippedRecipients
+          }
+        ).catch(() => undefined);
+      } else {
         try {
           const claimId = await claimEmail(
             "ATTENDANCE_DAILY",
@@ -507,10 +535,13 @@ export class SessionAttendanceService {
             emailMessage.slice(0, 300),
             {
               scheduleId: slot.id,
+              courseId: slot.course_id,
+              courseName: slot.course_name,
               studentId: entry.studentId,
               status,
               isCorrection,
-              hoursLeft
+              attendancePercentage: courseStats.attendancePercentage,
+              ...(skippedRecipients.length > 0 ? { skippedRecipients } : {})
             }
           );
 
@@ -566,7 +597,7 @@ export class SessionAttendanceService {
 
     return {
       success: true,
-      message: `Attendance saved for ${savedCount} of ${entries.length} students. Individual notices sent to Students & Parents, and full class report sent to Teacher & Admin.`,
+      message: `Attendance saved for ${savedCount} of ${entries.length} students. Individual notices sent to Students & Parents, and class report sent to Teacher (Admin receives daily digest).`,
       processedCount: savedCount,
       presentCount,
       absentCount,

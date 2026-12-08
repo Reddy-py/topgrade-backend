@@ -165,3 +165,11 @@ export function publicTeacherView(t: any): any {
     status: t.status,
   };
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function scopeStudentIds(scope: AccessScope): string[] {
+  const all = Array.from(scope.studentKeys);
+  const uuids = all.filter((k) => UUID_RE.test(k));
+  return uuids.length > 0 ? uuids : all;
+}

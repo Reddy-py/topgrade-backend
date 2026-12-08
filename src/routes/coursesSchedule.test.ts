@@ -403,11 +403,12 @@ describe("TASK 17 - PART D: Courses Create the Schedule & Collisions (Offline Mo
     assert.equal((tables.schedules || []).length, beforeCount, "Batch creation must abort atomically with 0 extra slots");
   });
 
-  test("Test 4: Marking attendance for a 2-hour class deducts 2 hours from token balance; marking absent deducts 0 hours", async () => {
+  test("Test 4: Marking attendance (Present or Absent) deducts 0 hours; tokens remain unchanged", async () => {
     const cMock = createMockReqRes({
       name: "Attendance 2-Hour Test Course",
       category: "STEM & Technology",
-      class_length: 2
+      class_length: 2,
+      grade_levels: ["All Grades"]
     });
     await createCourseHandler(cMock.req, cMock.res);
     assert.equal(cMock.res.statusCode, 201);
@@ -433,7 +434,7 @@ describe("TASK 17 - PART D: Courses Create the Schedule & Collisions (Offline Mo
       remarks: "Present for 2-hour session"
     });
 
-    assert.equal(markRes1.token.remaining, 8, "Balance must be 8 after deducting 2 hours");
+    assert.equal(markRes1.token.remaining, 10, "Balance must remain 10 (no token deduction on attendance)");
 
     await markAttendance({
       studentIdOrCode: testStudentId,
@@ -448,7 +449,7 @@ describe("TASK 17 - PART D: Courses Create the Schedule & Collisions (Offline Mo
 
     const balances = await getBalances(testStudentId);
     const courseBal = balances.find((b: any) => b.courseId === course.id);
-    assert.equal(courseBal?.balance, 8, "Balance must remain 8 (0 hours deducted for absent mark)");
+    assert.equal(courseBal?.balance, 10, "Balance must remain 10 (0 hours deducted on attendance)");
   });
 
   test("Test 5: Changing class_length on a course with enrolled students is rejected with HTTP 400", async () => {

@@ -6,6 +6,7 @@ import { claimEmail, finishEmail, logEmail, listEmailLog, statusFromDispatch } f
 import { instituteNow, instituteTimezone, isBirthdayToday } from "./instituteTime.js";
 import { studentContactEmails, studentOwnEmails, allStudentAndParentEmails } from "./studentNotices.js";
 import { parseEnvNumber } from "../utils/parseEnv.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 // The log of what was sent lives in the Supabase table email_log (see migration 20261012_email_log.sql).
 // Nothing is kept on disk, so a restart, a redeploy or a second server can never repeat a birthday wish.
@@ -126,7 +127,7 @@ export async function sendCourseExamNotification(student: StudentDossier, examDa
     phone: student.primaryMobile || ""
   }));
 
-  const adminEmail = (process.env.ADMIN_EMAIL || process.env.GMAIL_USER || "tglbiz101@gmail.com").trim().toLowerCase();
+  const adminEmail = getPrimaryAdminEmail();
   if (adminEmail && !uniqueRecipients.includes(adminEmail)) {
     recipients.push({
       role: "ADMIN",
@@ -223,7 +224,7 @@ export async function sendExamGoodLuckWishes(student: StudentDossier, examDate: 
     phone: student.primaryMobile || ""
   }));
 
-  const adminEmail = (process.env.ADMIN_EMAIL || process.env.GMAIL_USER || "tglbiz101@gmail.com").trim().toLowerCase();
+  const adminEmail = getPrimaryAdminEmail();
   if (adminEmail && !uniqueRecipients.includes(adminEmail)) {
     recipients.push({ role: "ADMIN", email: adminEmail, name: "System Administrator", phone: "" });
   }
@@ -474,7 +475,7 @@ export async function runAutomatedEmailScan(
 
   // C. Admin Notice: If NO birthdays found today, notify Admin
   if (birthdaysSent === 0) {
-    const adminEmail = (process.env.ADMIN_EMAIL || process.env.GMAIL_USER || "tglbiz101@gmail.com").trim().toLowerCase();
+    const adminEmail = getPrimaryAdminEmail();
     let shouldSend = !!opts.forceAdminDigest || !!opts.ignoreSendHour;
     let claimId: string | null = null;
 

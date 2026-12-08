@@ -139,6 +139,7 @@ export const getStudentsHandler = async (req: AuthenticatedRequest, res: express
     const maxHours = req.query.maxHours !== undefined && req.query.maxHours !== "" ? Number(req.query.maxHours) : undefined;
     const feePlan = toArray(req.query.plan || req.query.feePlan || req.query.plans);
     const paymentMethod = toArray(req.query.paymentMethod || req.query.paymentMethods);
+    const profileStatus = (req.query.profileStatus as string) || "ALL";
     const sortBy = (req.query.sortBy as string) || "name";
     const sortOrder = (req.query.sortOrder as "asc" | "desc") || "asc";
 
@@ -173,6 +174,7 @@ export const getStudentsHandler = async (req: AuthenticatedRequest, res: express
       maxHours,
       feePlan,
       paymentMethod,
+      profileStatus,
       sortBy,
       sortOrder,
       currentUser

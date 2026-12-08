@@ -5,6 +5,12 @@ export type EmailKind =
   | "NEW_STUDENT_REGISTERED"
   | "STUDENT_ADDED"
   | "STUDENT_UPDATED"
+  | "TEACHER_UPDATED"
+  | "COURSE_UPDATED"
+  | "COURSE_REGISTRATION_REQUESTED"
+  | "COURSE_REGISTRATION_DECIDED"
+  | "SCHEDULE_REGISTRATION"
+  | "SCHEDULE_CANCELLED"
   | "CLASS_SCHEDULE_EVENT"
   | "CLASS_REMINDER_24H"
   | "TEACHER_DAILY_AGENDA"
@@ -25,7 +31,7 @@ export type EmailKind =
   | "EXAM_GOOD_LUCK"
   | string;
 
-export type EmailStatus = "sending" | "sent" | "failed" | "simulated";
+export type EmailStatus = "sending" | "sent" | "failed" | "simulated" | "skipped";
 
 const STUCK_AFTER_MS = 15 * 60 * 1000;
 export const MAX_AUTO_RETRIES = 3;

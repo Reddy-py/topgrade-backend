@@ -1,12 +1,11 @@
 import { dispatchMultiChannelNotification } from "./notificationService.js";
-import { consumeAttendanceToken, refundAttendanceToken, findCourse, findStudent, getBalances, LOW_TOKEN_LIMIT } from "./tokenService.js";
+import { findCourse, findStudent, getBalances, LOW_TOKEN_LIMIT } from "./tokenService.js";
 import {
   saveAttendance, findOpenCheckin, setCheckOut, listAttendance, statsFor, isAttended, classKeyOf,
   type AttendanceRecord, type AttendanceStatusEnum, type ScanMethodEnum, type RecordInput,
 } from "./attendanceRepo.js";
 import { instituteNow } from "./instituteTime.js";
 import { studentContactEmails } from "./studentNotices.js";
-import { supabaseAdmin } from "../supabase.js";
 import { isRealEmail } from "../constants/domains.js";
 
 export type { AttendanceRecord, AttendanceStatusEnum, ScanMethodEnum };
@@ -31,121 +30,26 @@ export interface TokenOutcome {
 }
 
 /**
- * Saves one attendance mark and keeps the class token in step:
- * PRESENT or LATE uses one token, any other status gives it back, marking again does nothing extra.
- * The token and the attendance row use the SAME class key, so every screen counts a class once.
+ * Saves one attendance mark without touching token wallets.
+ * Reserved class tokens are deducted strictly at schedule registration (and refunded on unregister/cancel).
  */
 export async function markAttendance(p: RecordInput): Promise<{ record: AttendanceRecord; created: boolean; token: TokenOutcome }> {
   const saved = await saveAttendance(p);
   const token: TokenOutcome = { owed: false, low: false };
   const courseKey = p.courseId || p.courseName || "";
-  const classRef = `${classKeyOf(p)}:${p.date}`;
   try {
     const courseObj = courseKey ? await findCourse(courseKey) : null;
-    if (!courseObj) {
-      token.warning = "No hour was used: this class is not linked to a course.";
-      return { record: saved.record, created: saved.created, token };
-    }
-
-    // Check if student's tokens were already deducted at schedule registration (no double deduction; absent stays consumed)
-    let prepaidAtBooking = false;
     const stuObj = await findStudent(p.studentIdOrCode);
-    if (stuObj && p.scheduleId) {
-      try {
-        const { data: enrs } = await supabaseAdmin
-          .from("student_enrollments")
-          .select("id")
-          .eq("student_id", stuObj.id)
-          .eq("slot_id", p.scheduleId)
-          .in("status", ["ACTIVE", "COMPLETED"]);
-        if (enrs && enrs.length > 0) {
-          const refs = enrs.map((e: any) => `booking:${e.id}`);
-          const { data: debits } = await supabaseAdmin
-            .from("token_ledger")
-            .select("id")
-            .in("ref", refs)
-            .limit(1);
-          if (debits && debits.length > 0) prepaidAtBooking = true;
-        }
-      } catch {}
-    }
-
-    if (prepaidAtBooking && stuObj) {
+    if (courseObj && stuObj) {
       const wallets = await getBalances(stuObj.id);
       const cw = wallets.find(w => w.courseId === courseObj.id) || wallets[0];
       const rem = cw ? cw.balance : 0;
       token.remaining = rem;
       token.owed = rem < 0;
       token.low = rem <= LOW_TOKEN_LIMIT;
-      return { record: saved.record, created: saved.created, token };
     }
-
-    if (isAttended(p.status)) {
-      const used = await consumeAttendanceToken({
-        studentIdOrCode: p.studentIdOrCode,
-        courseIdOrName: courseKey,
-        classRef,
-        hours: p.hours,
-        by: p.markedByUserId ?? null
-      });
-      token.remaining = used.balance;
-      token.owed = !!used.owed;
-      token.low = !!used.low;
-      const hrsText = (p.hours || 1) > 1 ? `${p.hours} hours deducted` : "1 hour deducted";
-      token.warning = used.owed
-        ? `No hours left (${hrsText}): ${-(used.balance ?? 0)} hour(s) owed. Ask the parent to buy hours.`
-        : used.low ? `Low hours (${hrsText}): ${used.balance} hour(s) left.` : undefined;
-
-      // R3: After a Present deduction, if remaining hours < slot class hours, transition enrollment to PAUSED_NO_HOURS
-      if (used.balance !== undefined && used.balance < (p.hours || 1)) {
-        const student = await findStudent(p.studentIdOrCode);
-        const course = await findCourse(courseKey);
-        if (student && course) {
-          try {
-            await supabaseAdmin
-              .from("student_enrollments")
-              .update({ status: "PAUSED_NO_HOURS", paused_at: new Date().toISOString() })
-              .eq("student_id", student.id)
-              .eq("status", "ACTIVE");
-          } catch {}
-
-          const targetEmail = isRealEmail(student.email) ? student.email : (student.parentEmails || []).find((e: string) => isRealEmail(e));
-          if (targetEmail) {
-            dispatchMultiChannelNotification({
-              recipients: [{ role: "STUDENT", email: targetEmail, name: student.name }],
-              subject: `[TopGrade] Hours used up for ${course.name}`,
-              message: `All available hours for student ${student.name} in course ${course.name} have been used up. Their enrollment has been paused until additional hours are added by the institute.`,
-              eventType: "ATTENDANCE_ALERT"
-            }).catch((e: any) => console.warn("Hours used up email notice:", e?.message));
-          }
-        }
-      }
-    } else {
-      const back = await refundAttendanceToken({
-        studentIdOrCode: p.studentIdOrCode,
-        courseIdOrName: courseKey,
-        classRef,
-        hours: p.hours,
-        by: p.markedByUserId ?? null
-      });
-      token.remaining = back.balance;
-
-      // R3: When attendance is changed to absent and hours are refunded, restore active enrollment if seat available
-      if (back.balance !== undefined && back.balance >= (p.hours || 1)) {
-        const student = await findStudent(p.studentIdOrCode);
-        if (student) {
-          try {
-            await supabaseAdmin
-              .from("student_enrollments")
-              .update({ status: "ACTIVE", paused_at: null })
-              .eq("student_id", student.id)
-              .eq("status", "PAUSED_NO_HOURS");
-          } catch {}
-        }
-      }
-    }
-  } catch (err: any) {
-    token.warning = `Hour update failed: ${err?.message}`;
+  } catch {
+    // Non-blocking balance lookup: attendance never blocks on or deducts tokens
   }
   return { record: saved.record, created: saved.created, token };
 }

@@ -228,7 +228,10 @@ router.post("/daily-rollcall", async (req, res): Promise<any> => {
         else if (status === "ABSENT") absentCount++;
         else excusedCount++;
 
-        const stats = await statsFor(saved.record.studentId);
+        const stats = await statsFor(saved.record.studentId, {
+          courseId: slot.course_id,
+          courseName
+        });
         const studentName = saved.record.studentName;
 
         // Student history ledger
@@ -243,26 +246,25 @@ router.post("/daily-rollcall", async (req, res): Promise<any> => {
         });
 
         // Automatic notification to BOTH student AND all parent emails when marked Present or Absent
+        // Always invoke so missing recipients are silently skipped and logged in email_log
         const student = await findStudent(studentKey);
-        const studentRealEmail = isRealEmail(student?.email) ? student!.email : null;
-        const parentRealEmails = Array.from(new Set((student?.parentEmails || []).filter((e: string) => isRealEmail(e))));
+        const studentRawEmail = student?.email || "";
+        const parentRawEmails = Array.from(new Set(student?.parentEmails || []));
 
-        if (studentRealEmail || parentRealEmails.length > 0) {
-          const isCorrection = !saved.created;
-          const noticeRemarks = isCorrection ? `[Corrected] ${remarks || ""}`.trim() : remarks;
-          sendDailyAttendanceRollCallEmail({
-            studentEmail: studentRealEmail,
-            parentEmails: parentRealEmails,
-            parentEmail: parentRealEmails[0] || studentRealEmail || "",
-            studentName,
-            courseName,
-            date: rollDate,
-            status,
-            remarks: noticeRemarks,
-            attendancePercentage: stats.attendancePercentage,
-            markedBy: recordedBy
-          }).catch(err => console.warn("Roll-call email warning:", err));
-        }
+        const isCorrection = !saved.created;
+        const noticeRemarks = isCorrection ? `[Corrected] ${remarks || ""}`.trim() : remarks;
+        sendDailyAttendanceRollCallEmail({
+          studentEmail: studentRawEmail,
+          parentEmails: parentRawEmails,
+          parentEmail: parentRawEmails[0] || "",
+          studentName,
+          courseName,
+          date: rollDate,
+          status,
+          remarks: noticeRemarks,
+          attendancePercentage: stats.attendancePercentage,
+          markedBy: recordedBy
+        }).catch(err => console.warn("Roll-call email warning:", err));
 
         processedRecords.push({
           studentId: saved.record.studentId,
@@ -315,7 +317,7 @@ router.post("/daily-rollcall", async (req, res): Promise<any> => {
       success: !allFailed,
       message: allFailed
         ? "Nothing was saved. " + (rejected[0]?.reason || "")
-        : `Attendance saved for ${processedRecords.length} students. Individual Present/Absent emails sent to Students & Parents, and class summary report sent to Teacher & Admin.${rejected.length ? ` ${rejected.length} could not be saved.` : ""}`,
+        : `Attendance saved for ${processedRecords.length} students. Individual Present/Absent emails sent to Students & Parents, and class summary report sent to Teacher (Admin receives daily digest).${rejected.length ? ` ${rejected.length} could not be saved.` : ""}`,
       data: {
         date: rollDate, courseName, total: processedRecords.length,
         present: presentCount, absent: absentCount, excused: excusedCount,

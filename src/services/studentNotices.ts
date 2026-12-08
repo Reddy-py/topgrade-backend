@@ -50,6 +50,12 @@ const FIELDS: Array<{ label: string; get: (s: StudentDossier) => string }> = [
   { label: "Parent email(s)", get: s => join(s.parentEmails) },
   { label: "Parent phone(s)", get: s => join(s.parentPhones) },
   { label: "Home address", get: s => s.residentialAddress || "" },
+  { label: "Alternate / Mailing address", get: s => (s as any).alternateAddress || (s as any).studentAddress || "" },
+  { label: "Student WhatsApp", get: s => s.studentWhatsapp || "" },
+  { label: "Parent WhatsApp", get: s => join(s.parentWhatsapp) },
+  { label: "Emergency contact", get: s => (s as any).emergencyContactName || "" },
+  { label: "Emergency relationship", get: s => (s as any).emergencyContactRelationship || "" },
+  { label: "Program type", get: s => (s as any).program_type || "" },
   { label: "Program", get: s => s.program || "" },
   { label: "Courses", get: s => (s.allocatedCourses || []).map((c: any) => c.courseName || c.name || "").filter(Boolean).join(", ") },
   { label: "Teacher", get: s => s.teacher || "" },
@@ -57,6 +63,10 @@ const FIELDS: Array<{ label: string; get: (s: StudentDossier) => string }> = [
   { label: "Start date", get: s => s.startDate || "" },
   { label: "End date", get: s => s.endDate || "" },
   { label: "Exam date", get: s => s.examDate || "" },
+  { label: "Fee plan", get: s => (s as any).feePlan || "" },
+  { label: "Discount", get: s => String((s as any).discount ?? "") },
+  { label: "Payment method", get: s => (s as any).paymentMethod || "" },
+  { label: "Notes", get: s => (s as any).notes || "" },
   { label: "Status", get: s => s.status },
 ];
 
@@ -87,14 +97,14 @@ function recipientsFor(student: StudentDossier, emails: string[]) {
 }
 
 import { renderTemplate } from "./emailTemplateService.js";
-import { getAdminNotificationEmails } from "./instituteSettingsService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 /** "Your details were registered" email to both student, all parents, and admin. */
 export async function sendStudentAddedEmail(student: StudentDossier): Promise<void> {
   const to = allStudentAndParentEmails(student);
   const key = student.id || student.studentCode || "";
   const { dateStr } = instituteNow();
-  const adminEmail = (process.env.ADMIN_EMAIL || "tglbiz101@gmail.com").trim();
+  const adminEmail = getPrimaryAdminEmail();
   if ((to.length === 0 && !adminEmail) || !key) return;
 
   try {
@@ -121,13 +131,9 @@ export async function sendStudentAddedEmail(student: StudentDossier): Promise<vo
 
     const recipients = recipientsFor(student, to);
 
-    // Guarantee admin is always included
-    const adminEmails = await getAdminNotificationEmails();
-    const allAdmins = Array.from(new Set([adminEmail, ...adminEmails, "tglbiz101@gmail.com"].filter(Boolean)));
-    for (const ae of allAdmins) {
-      if (isRealEmail(ae) && !recipients.some(r => r.email.toLowerCase() === ae.toLowerCase())) {
-        recipients.push({ role: "ADMIN" as any, email: ae, name: "Administrator", phone: "" });
-      }
+    // Guarantee single primary admin receives notice
+    if (isRealEmail(adminEmail) && !recipients.some(r => r.email.toLowerCase() === adminEmail.toLowerCase())) {
+      recipients.push({ role: "ADMIN" as any, email: adminEmail, name: "Administrator", phone: "" });
     }
 
     const result = await dispatchMultiChannelNotification({
@@ -159,9 +165,11 @@ export async function sendStudentUpdatedEmail(before: StudentDossier, after: Stu
   const oldOwn = realEmail(before.email);
   const newOwn = realEmail(after.email);
   const oldEmailNotice = oldOwn && newOwn && oldOwn !== newOwn ? oldOwn : null;
-  const adminEmail = (process.env.ADMIN_EMAIL || "tglbiz101@gmail.com").trim();
+  const adminEmail = getPrimaryAdminEmail();
   let subject = `Your details were updated: ${after.fullName}`;
   if ((to.length === 0 && !oldEmailNotice && !adminEmail) || !key) return;
+
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
 
   try {
     const listHtml = `
@@ -186,44 +194,42 @@ export async function sendStudentUpdatedEmail(before: StudentDossier, after: Stu
       // Fallback
     }
 
-    // Merge recipient emails from after AND before to guarantee no contact email is dropped
-    const combinedEmails = Array.from(new Set([
-      ...allStudentAndParentEmails(after),
-      ...allStudentAndParentEmails(before),
-      ...((after.studentEmails || []).map(realEmail).filter(Boolean) as string[]),
-      ...((before.studentEmails || []).map(realEmail).filter(Boolean) as string[]),
-      ...((after.parentEmails || []).map(realEmail).filter(Boolean) as string[]),
-      ...((before.parentEmails || []).map(realEmail).filter(Boolean) as string[]),
-      ...(after.email && isRealEmail(after.email) ? [normEmail(after.email)!] : []),
-      ...(before.email && isRealEmail(before.email) ? [normEmail(before.email)!] : []),
-    ]));
+    const recipients: Array<{ role: "STUDENT" | "PARENT" | "ADMIN"; email: string; name: string; phone: string }> = [];
+    const seen = new Set<string>();
 
-    const recipients = recipientsFor(after, combinedEmails);
-
-    // Guarantee student email is always included if valid
-    const cleanStudentEmail = realEmail(after.email) || realEmail(before.email);
-    if (cleanStudentEmail && !recipients.some(r => r.email.toLowerCase() === cleanStudentEmail.toLowerCase())) {
-      recipients.push({ role: "STUDENT", email: cleanStudentEmail, name: after.fullName, phone: after.primaryMobile || "" });
+    // (a) Student if real email on file; otherwise skip silently and log reason
+    const studentTargets = Array.from(new Set([...studentOwnEmails(after), ...studentOwnEmails(before)]));
+    if (studentTargets.length === 0) {
+      skippedRecipients.push({ role: "STUDENT", name: after.fullName, reason: "No real student email on file" });
+    } else {
+      for (const se of studentTargets) {
+        if (!seen.has(se.toLowerCase())) {
+          seen.add(se.toLowerCase());
+          recipients.push({ role: "STUDENT", email: se, name: after.fullName, phone: after.primaryMobile || "" });
+        }
+      }
     }
 
-    // Guarantee parent email(s) are always included if valid
-    const effectiveParents = [
+    // (b) Parent(s) if real email on file; otherwise skip silently and log reason
+    const parentTargets = Array.from(new Set([
       ...((after.parentEmails || []).map(realEmail).filter(Boolean) as string[]),
       ...((before.parentEmails || []).map(realEmail).filter(Boolean) as string[])
-    ];
-    for (const pe of effectiveParents) {
-      if (isRealEmail(pe) && !recipients.some(r => r.email.toLowerCase() === pe.toLowerCase())) {
-        recipients.push({ role: "PARENT", email: pe, name: `Parent of ${after.fullName}`, phone: "" });
+    ]));
+    if (parentTargets.length === 0) {
+      skippedRecipients.push({ role: "PARENT", name: `Parent of ${after.fullName}`, reason: "No real parent email on file" });
+    } else {
+      for (const pe of parentTargets) {
+        if (!seen.has(pe.toLowerCase())) {
+          seen.add(pe.toLowerCase());
+          recipients.push({ role: "PARENT", email: pe, name: `Parent of ${after.fullName}`, phone: "" });
+        }
       }
     }
 
-    // Guarantee admin email(s) are always included
-    const adminEmails = await getAdminNotificationEmails();
-    const allAdmins = Array.from(new Set([adminEmail, ...adminEmails, "tglbiz101@gmail.com"].filter(Boolean)));
-    for (const ae of allAdmins) {
-      if (isRealEmail(ae) && !recipients.some(r => r.email.toLowerCase() === ae.toLowerCase())) {
-        recipients.push({ role: "ADMIN" as any, email: ae, name: "Administrator", phone: "" });
-      }
+    // (c) Standardized Admin email
+    if (isRealEmail(adminEmail) && !seen.has(adminEmail.toLowerCase())) {
+      seen.add(adminEmail.toLowerCase());
+      recipients.push({ role: "ADMIN", email: adminEmail, name: "Administrator", phone: "" });
     }
 
     const main = recipients.length > 0
@@ -235,6 +241,10 @@ export async function sendStudentUpdatedEmail(before: StudentDossier, after: Stu
           recipients,
         })
       : null;
+
+    if (main?.skippedRecipients) {
+      skippedRecipients.push(...main.skippedRecipients);
+    }
 
     if (oldEmailNotice) {
       await dispatchMultiChannelNotification({
@@ -249,8 +259,19 @@ export async function sendStudentUpdatedEmail(before: StudentDossier, after: Stu
     }
 
     const status = main ? statusFromDispatch(main) : "sent";
-    await logEmail("STUDENT_UPDATED", key, dateStr, [...to, ...(oldEmailNotice ? [oldEmailNotice] : [])], subject, status, main?.failures.join("; ") || undefined, message);
+    const deliveredEmails = recipients.map(r => r.email);
+    await logEmail(
+      "STUDENT_UPDATED",
+      key,
+      dateStr,
+      [...deliveredEmails, ...(oldEmailNotice ? [oldEmailNotice] : [])],
+      subject,
+      status,
+      main?.failures.join("; ") || undefined,
+      message,
+      { skippedRecipients, changedFields: changes.map(c => c.label) }
+    );
   } catch (err: any) {
-    await logEmail("STUDENT_UPDATED", key, dateStr, to, subject, "failed", err?.message);
+    await logEmail("STUDENT_UPDATED", key, dateStr, to, subject, "failed", err?.message, "", { skippedRecipients });
   }
 }

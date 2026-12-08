@@ -1,0 +1,563 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { supabaseAdmin } from "../supabase.js";
+import { getPrimaryAdminEmail, getSmtpSenderEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
+import { courseMatchesStudentGrade } from "../utils/courseEligibility.js";
+import { statsFor } from "./attendanceRepo.js";
+import { markAttendance } from "./attendanceService.js";
+import { computeStudentProfileCompleteness, inMemoryStudentStore } from "./studentService.js";
+import {
+  createFreeCourseRegistrationRequest,
+  decideCourseRegistrationRequest,
+  verifyCourseActionToken,
+  inMemoryCourseRegistrations
+} from "./courseRegistrationService.js";
+import { dispatchMultiChannelNotification, sendCompletedClassAttendanceReportEmail, sendDailyAttendanceRollCallEmail } from "./notificationService.js";
+import { sendScheduleRegistrationConfirmationEmail, broadcastAnnouncement } from "./eventEmailService.js";
+import { sendStudentUpdatedEmail } from "./studentNotices.js";
+import { ScheduleSlotService } from "./scheduleSlotService.js";
+import { TimedEmailScheduler } from "./timedEmailScheduler.js";
+import { getCoursesHandler } from "../routes/courses.js";
+
+function makeReqRes(query: Record<string, any> = {}, body: Record<string, any> = {}, user?: any) {
+  let statusCode = 200;
+  let jsonBody: any = null;
+  const req: any = { query, body, params: {}, user, headers: {}, protocol: "https", get: () => "api.topgrade.test" };
+  const res: any = {
+    status(c: number) { statusCode = c; return this; },
+    json(b: any) { jsonBody = b; return this; },
+    send(b: any) { jsonBody = b; return this; },
+  };
+  return { req, res, getStatus: () => statusCode, getBody: () => jsonBody };
+}
+
+describe("CRM Core Interlinked Business Rules E2E", () => {
+  const origFrom = (supabaseAdmin as any).from;
+  const origRpc = (supabaseAdmin as any).rpc;
+  const origSim = process.env.SIMULATE_EMAILS;
+
+  const tables: Record<string, any[]> = {
+    courses: [],
+    students: [],
+    teachers: [],
+    schedules: [],
+    student_enrollments: [],
+    course_enrollment_requests: [],
+    token_wallets: [],
+    token_ledger: [],
+    attendance: [],
+    email_log: [],
+    email_templates: [],
+    email_unsubscribes: [],
+    announcements: [],
+    announcement_recipients: [],
+    profiles: [],
+  };
+
+  const makeBuilder = (table: string) => {
+    const state: {
+      filters: Array<{ op: string; col: string; val: any }>;
+      orderCol?: string;
+      orderAsc?: boolean;
+      limitN?: number;
+      mode: "select" | "insert" | "update" | "upsert" | "delete";
+      payload?: any;
+      singleMode?: "single" | "maybeSingle" | null;
+    } = { filters: [], mode: "select", singleMode: null };
+
+    const applyFilters = (rows: any[]) =>
+      rows.filter((r) =>
+        state.filters.every((f) => {
+          const val = r[f.col];
+          if (f.op === "eq") return val === f.val;
+          if (f.op === "neq") return val !== f.val;
+          if (f.op === "in") return Array.isArray(f.val) && f.val.includes(val);
+          if (f.op === "gte") return String(val || "") >= String(f.val || "");
+          if (f.op === "lte") return String(val || "") <= String(f.val || "");
+          if (f.op === "ilike") return String(val || "").toLowerCase().includes(String(f.val || "").replace(/%/g, "").toLowerCase());
+          return true;
+        })
+      );
+
+    const exec = async () => {
+      const list = (tables[table] = tables[table] || []);
+      if (state.mode === "insert") {
+        const items = (Array.isArray(state.payload) ? state.payload : [state.payload]).map((row) => ({
+          id: row.id || `${table}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          created_at: row.created_at || new Date().toISOString(),
+          ...row,
+        }));
+        list.push(...items);
+        if (state.singleMode) return { data: items[0] || null, error: null };
+        return { data: items, error: null };
+      }
+      if (state.mode === "upsert") {
+        const rows = Array.isArray(state.payload) ? state.payload : [state.payload];
+        for (const r of rows) {
+          const idx = list.findIndex(
+            (ex) => (r.id && ex.id === r.id) || (table === "token_wallets" && ex.student_id === r.student_id && ex.course_id === r.course_id)
+          );
+          if (idx >= 0) list[idx] = { ...list[idx], ...r };
+          else list.push({ id: r.id || `${table}-${Date.now()}`, ...r });
+        }
+        return { data: rows, error: null };
+      }
+      if (state.mode === "update") {
+        const matched = applyFilters(list);
+        for (const m of matched) Object.assign(m, state.payload);
+        if (state.singleMode) return { data: matched[0] || null, error: null };
+        return { data: matched, error: null };
+      }
+      if (state.mode === "delete") {
+        const matched = new Set(applyFilters(list));
+        tables[table] = list.filter((r) => !matched.has(r));
+        return { data: Array.from(matched), error: null };
+      }
+
+      let res = [...applyFilters(list)];
+      if (state.orderCol) {
+        const col = state.orderCol;
+        const asc = state.orderAsc !== false;
+        res.sort((a, b) => (a[col] > b[col] ? (asc ? 1 : -1) : a[col] < b[col] ? (asc ? -1 : 1) : 0));
+      }
+      if (typeof state.limitN === "number") res = res.slice(0, state.limitN);
+      if (state.singleMode === "single") {
+        if (!res[0]) return { data: null, error: { message: "Not found" } };
+        return { data: res[0], error: null };
+      }
+      if (state.singleMode === "maybeSingle") {
+        return { data: res[0] || null, error: null };
+      }
+      return { data: res, error: null, count: res.length };
+    };
+
+    const builder: any = {
+      select() { return builder; },
+      insert(p: any) { state.mode = "insert"; state.payload = p; return builder; },
+      upsert(p: any) { state.mode = "upsert"; state.payload = p; return builder; },
+      update(p: any) { state.mode = "update"; state.payload = p; return builder; },
+      delete() { state.mode = "delete"; return builder; },
+      eq(col: string, val: any) { state.filters.push({ op: "eq", col, val }); return builder; },
+      neq(col: string, val: any) { state.filters.push({ op: "neq", col, val }); return builder; },
+      in(col: string, val: any[]) { state.filters.push({ op: "in", col, val }); return builder; },
+      gte(col: string, val: any) { state.filters.push({ op: "gte", col, val }); return builder; },
+      lte(col: string, val: any) { state.filters.push({ op: "lte", col, val }); return builder; },
+      ilike(col: string, val: any) { state.filters.push({ op: "ilike", col, val }); return builder; },
+      or() { return builder; },
+      order(col: string, opts?: { ascending?: boolean }) { state.orderCol = col; state.orderAsc = opts?.ascending !== false; return builder; },
+      limit(n: number) { state.limitN = n; return builder; },
+      single() { state.singleMode = "single"; return exec(); },
+      maybeSingle() { state.singleMode = "maybeSingle"; return exec(); },
+      then(resolve: any, reject: any) { return exec().then(resolve, reject); },
+    };
+    return builder;
+  };
+
+  before(() => {
+    process.env.SIMULATE_EMAILS = "true";
+    process.env.ADMIN_EMAIL = "tglbiz101@gmail.com";
+
+    (supabaseAdmin as any).from = (table: string) => makeBuilder(table);
+    (supabaseAdmin as any).rpc = async () => ({ data: null, error: { message: "use TS fallback" } });
+
+    const student6Id = "11111111-1111-4111-8111-111111111116";
+    const studentNoEmailId = "22222222-2222-4222-8222-222222222226";
+
+    tables.students = [
+      {
+        id: student6Id,
+        student_id_code: "TGST001",
+        name: "Rohan Sharma",
+        email: "rohan.stu@example.org",
+        parent_emails: ["parent.sharma@example.org"],
+        grade: "Grade 6",
+        school: "Oakridge School",
+        dob: "2014-05-10",
+        phone: "+1 555-201-9988",
+        address: "100 Main St, Plano TX",
+        status: "Active",
+      },
+      {
+        id: studentNoEmailId,
+        student_id_code: "TGST002",
+        name: "Maya",
+        email: "",
+        parent_emails: [],
+        grade: "Grade 6",
+        status: "Active",
+      }
+    ];
+
+    inMemoryStudentStore.length = 0;
+    inMemoryStudentStore.push(
+      {
+        id: student6Id,
+        studentCode: "TGST001",
+        firstName: "Rohan",
+        lastName: "Sharma",
+        fullName: "Rohan Sharma",
+        email: "rohan.stu@example.org",
+        parentEmails: ["parent.sharma@example.org"],
+        grade: "Grade 6",
+        school: "Oakridge School",
+        dob: "2014-05-10",
+        primaryMobile: "+1 555-201-9988",
+        residentialAddress: "100 Main St, Plano TX",
+        status: "ACTIVE",
+      },
+      {
+        id: studentNoEmailId,
+        studentCode: "TGST002",
+        firstName: "Maya",
+        lastName: "",
+        fullName: "Maya",
+        email: "",
+        parentEmails: [],
+        grade: "Grade 6",
+        school: "",
+        dob: "",
+        primaryMobile: "",
+        status: "ACTIVE",
+      }
+    );
+
+    tables.teachers = [
+      { id: "tch-1", teacher_id_code: "TGTCH001", name: "Anita Rao", email: "anita.teacher@example.org", status: "Active" },
+      { id: "tch-noemail", teacher_id_code: "TGTCH002", name: "Bob NoEmail", email: "", status: "Active" },
+    ];
+
+    tables.courses = [
+      { id: "crs-g6", course_code: "TGC001", name: "Middle School Robotics", grade_levels: ["Grade 6"], status: "Active", required_teacher_skills: "Robotics" },
+      { id: "crs-g9", course_code: "TGC002", name: "AP Physics", grade_levels: ["Grade 9", "Grade 10"], status: "Active", required_teacher_skills: "Science" },
+      { id: "crs-all", course_code: "TGC003", name: "Study Skills Workshop", grade_levels: ["All Grades"], status: "Active", required_teacher_skills: "Other" },
+      { id: "crs-unassigned", course_code: "TGC004", name: "Legacy Unassigned Course", status: "Active", required_teacher_skills: "Other" },
+    ];
+
+    tables.schedules = [
+      {
+        id: "slot-g6-open",
+        course_id: "crs-g6",
+        course_name: "Middle School Robotics",
+        teacher_id: "tch-1",
+        teacher_name: "Anita Rao",
+        teacher_email: "anita.teacher@example.org",
+        day_of_week: "Tuesday",
+        start_time: "04:00 PM",
+        end_time: "06:00 PM",
+        time_slot: "04:00 PM - 06:00 PM",
+        duration_hours: 2,
+        max_students: 2,
+        is_active: true,
+        status: "open",
+        notes: "Room 201",
+      },
+      {
+        id: "slot-g6-full",
+        course_id: "crs-g6",
+        course_name: "Middle School Robotics",
+        teacher_id: "tch-1",
+        teacher_name: "Anita Rao",
+        day_of_week: "Thursday",
+        start_time: "04:00 PM",
+        end_time: "05:00 PM",
+        time_slot: "04:00 PM - 05:00 PM",
+        duration_hours: 1,
+        max_students: 1,
+        is_active: true,
+        status: "open",
+        notes: "Room 202",
+      },
+    ];
+
+    // Pre-fill slot-g6-full with student2 so it has 0 free seats
+    tables.student_enrollments = [
+      { id: "enr-existing-full", slot_id: "slot-g6-full", student_id: studentNoEmailId, course_id: "crs-g6", hours_total: 1, status: "ACTIVE" }
+    ];
+  });
+
+  after(() => {
+    (supabaseAdmin as any).from = origFrom;
+    (supabaseAdmin as any).rpc = origRpc;
+    process.env.SIMULATE_EMAILS = origSim;
+    inMemoryCourseRegistrations.length = 0;
+  });
+
+  it("1. Standardizes single admin/SMTP email on tglbiz101@gmail.com and blocks admin@topgrade.edu", async () => {
+    assert.equal(getPrimaryAdminEmail(), "tglbiz101@gmail.com");
+    assert.equal(getSmtpSenderEmail(), "tglbiz101@gmail.com");
+    assert.equal(isNonDeliverableAdminAlias("admin@topgrade.edu"), true);
+
+    const dispatchRes = await dispatchMultiChannelNotification({
+      eventType: "ADMISSION_INQUIRY",
+      recipients: [
+        { role: "ADMIN", email: "admin@topgrade.edu", name: "Login Only" },
+        { role: "STUDENT", email: "", name: "No Email Student" },
+        { role: "ADMIN", email: "tglbiz101@gmail.com", name: "Primary Admin" }
+      ],
+      subject: "Admin Sanity Check",
+      message: "Hello"
+    });
+
+    assert.equal(dispatchRes.simulated, 1);
+    assert.equal(dispatchRes.skippedRecipients?.length, 2);
+  });
+
+  it("2. Filters courses by student grade server-side and detects unassigned courses", async () => {
+    assert.equal(courseMatchesStudentGrade({ grade_levels: ["Grade 6"] }, "6"), true);
+    assert.equal(courseMatchesStudentGrade({ grade_levels: ["Middle School"] }, "Grade 6"), true);
+    assert.equal(courseMatchesStudentGrade({ grade_levels: ["Grade 9", "Grade 10"] }, "Grade 6"), false);
+    assert.equal(courseMatchesStudentGrade({}, "Grade 6"), false);
+
+    const { req, res, getStatus, getBody } = makeReqRes(
+      {},
+      {},
+      { id: "11111111-1111-4111-8111-111111111116", role: "STUDENT", email: "rohan.stu@example.org", studentId: "11111111-1111-4111-8111-111111111116" }
+    );
+    await getCoursesHandler(req, res);
+    assert.equal(getStatus(), 200);
+    const names = getBody().data.map((c: any) => c.name);
+    assert.ok(names.includes("Middle School Robotics"));
+    assert.ok(names.includes("Study Skills Workshop"));
+    assert.equal(names.includes("AP Physics"), false);
+    assert.equal(names.includes("Legacy Unassigned Course"), false);
+  });
+
+  it("3. Handles Free Course Registration -> Duplicate Pending Rejection -> Admin Reject -> Re-request -> Admin Accept + Email #4 & #5", async () => {
+    const stuId = "11111111-1111-4111-8111-111111111116";
+
+    // Free request (no tokens required)
+    const req1 = await createFreeCourseRegistrationRequest({
+      studentId: stuId,
+      courseId: "crs-g6",
+      callerRole: "STUDENT",
+      actionBaseUrl: "https://api.topgrade.test"
+    });
+    assert.equal(req1.ok, true);
+    assert.equal(req1.statusCode, 201);
+    assert.equal(req1.request?.requested_hours, 0);
+
+    // Email #4 went ONLY to tglbiz101@gmail.com
+    const reqEmailLog = tables.email_log!.find((l) => l.kind === "COURSE_REGISTRATION_REQUESTED");
+    assert.ok(reqEmailLog);
+    assert.deepEqual(reqEmailLog.recipients, ["tglbiz101@gmail.com"]);
+
+    // Verify signed HMAC token from URL format
+    const acceptUrl = String(reqEmailLog.body_preview || "");
+    assert.ok(acceptUrl.length > 0);
+    const expMatch = req1.request?.id;
+    assert.ok(expMatch);
+    assert.equal(verifyCourseActionToken("wrong-id", "ACCEPT", Date.now() + 10000, "bad"), false);
+
+    // Duplicate PENDING blocked
+    const dupReq = await createFreeCourseRegistrationRequest({
+      studentId: stuId,
+      courseId: "crs-g6",
+      callerRole: "STUDENT"
+    });
+    assert.equal(dupReq.ok, false);
+    assert.equal(dupReq.statusCode, 409);
+
+    // Admin rejects
+    const rejRes = await decideCourseRegistrationRequest({
+      requestId: req1.request!.id,
+      decision: "REJECTED",
+      reviewedBy: "tglbiz101@gmail.com",
+      reason: "Try next term"
+    });
+    assert.equal(rejRes.ok, true);
+
+    // Student CAN immediately re-request after rejection
+    const req2 = await createFreeCourseRegistrationRequest({
+      studentId: stuId,
+      courseId: "crs-g6",
+      callerRole: "STUDENT"
+    });
+    assert.equal(req2.ok, true);
+    assert.equal(req2.statusCode, 201);
+
+    // Admin accepts
+    const accRes = await decideCourseRegistrationRequest({
+      requestId: req2.request!.id,
+      decision: "ACCEPTED",
+      reviewedBy: "tglbiz101@gmail.com"
+    });
+    assert.equal(accRes.ok, true);
+
+    // Email #5 sent to Student + Parent ONLY (not admin)
+    const decisionLogs = tables.email_log!.filter((l) => l.kind === "COURSE_REGISTRATION_DECIDED");
+    assert.equal(decisionLogs.length, 2);
+    assert.deepEqual(decisionLogs[1].recipients, ["rohan.stu@example.org", "parent.sharma@example.org"]);
+  });
+
+  it("4. Deducts exact duration tokens at Schedule Booking, fires Email #6, refunds ALWAYS on unregister/cancel, and marks Attendance with 0 token deduction", async () => {
+    const stuId = "11111111-1111-4111-8111-111111111116";
+    // Credit 3 tokens
+    tables.token_wallets!.push({ student_id: stuId, course_id: "crs-g6", balance: 3 });
+
+    // Book 2-hour slot -> deducts 2 tokens (3 -> 1)
+    const booking = await ScheduleSlotService.bookSlot(stuId, "slot-g6-open");
+    assert.equal(booking.tokensDeducted, 2);
+    assert.equal(booking.balance, 1);
+
+    // Fire Email #6 -> Teacher + Parent + Student + Admin
+    await sendScheduleRegistrationConfirmationEmail({
+      enrollmentId: booking.bookingId,
+      courseName: "Middle School Robotics",
+      dayOfWeek: "Tuesday",
+      timeSlot: "04:00 PM - 06:00 PM",
+      room: "Room 201",
+      teacherName: "Anita Rao",
+      teacherEmail: "anita.teacher@example.org",
+      studentName: "Rohan Sharma",
+      studentEmail: "rohan.stu@example.org",
+      parentEmails: ["parent.sharma@example.org"],
+      durationHours: 2,
+      remainingBalance: booking.balance
+    });
+    const schedLog = tables.email_log!.find((l) => l.kind === "SCHEDULE_REGISTRATION");
+    assert.ok(schedLog);
+    assert.equal(schedLog.recipients.includes("anita.teacher@example.org"), true);
+    assert.equal(schedLog.recipients.includes("parent.sharma@example.org"), true);
+    assert.equal(schedLog.recipients.includes("rohan.stu@example.org"), true);
+    assert.equal(schedLog.recipients.includes("tglbiz101@gmail.com"), true);
+
+    // Marking attendance (Present + Absent) deducts 0 tokens!
+    const attPresent = await markAttendance({
+      studentIdOrCode: stuId,
+      status: "PRESENT",
+      courseId: "crs-g6",
+      courseName: "Middle School Robotics",
+      scheduleId: "slot-g6-open",
+      date: "2026-12-08",
+      hours: 2,
+      scanMethod: "TEACHER_ROLLCALL",
+      markedByName: "Anita Rao"
+    });
+    assert.equal(attPresent.token.remaining, 1);
+
+    // Student unregisters (even immediately / < 24h) -> ALWAYS refunds 2 reserved tokens (1 -> 3)!
+    const cancelRes = await ScheduleSlotService.cancelBooking(booking.bookingId, stuId, "Changed schedule", false);
+    assert.equal(cancelRes.tokensReleased, 2);
+    const walletAfterUnreg = tables.token_wallets!.find((w) => w.student_id === stuId && w.course_id === "crs-g6");
+    assert.equal(walletAfterUnreg.balance, 3);
+
+    // Re-book and Admin cancels whole slot -> full refund to all active students!
+    const rebook = await ScheduleSlotService.bookSlot(stuId, "slot-g6-open");
+    assert.equal(rebook.balance, 1);
+    const adminCancel = await ScheduleSlotService.cancelSlot("slot-g6-open", "admin", "Teacher unavailable");
+    assert.equal(adminCancel.tokensReleased, 2);
+    assert.equal(walletAfterUnreg.balance, 3);
+  });
+
+  it("5. Computes strict per-course attendance % (Email #8), skips live admin report (Teacher only), and summarizes Present+Absent in Daily Admin Digest", async () => {
+    const stuId = "11111111-1111-4111-8111-111111111116";
+    // Already has 1 PRESENT in crs-g6; add 1 PRESENT & 1 ABSENT in crs-all (50% in crs-all, 100% in crs-g6!)
+    await markAttendance({
+      studentIdOrCode: stuId,
+      status: "PRESENT",
+      courseId: "crs-all",
+      courseName: "Study Skills Workshop",
+      date: "2026-12-07",
+      scanMethod: "MANUAL_MARKING"
+    });
+    await markAttendance({
+      studentIdOrCode: stuId,
+      status: "ABSENT",
+      courseId: "crs-all",
+      courseName: "Study Skills Workshop",
+      date: "2026-12-08",
+      scanMethod: "MANUAL_MARKING"
+    });
+
+    const g6Stats = await statsFor(stuId, { courseId: "crs-g6", courseName: "Middle School Robotics" });
+    const allSkillsStats = await statsFor(stuId, { courseId: "crs-all", courseName: "Study Skills Workshop" });
+    assert.equal(g6Stats.attendancePercentage, 100);
+    assert.equal(allSkillsStats.attendancePercentage, 50);
+
+    // Completed class attendance report emails Teacher ONLY (no live Admin)
+    await sendCompletedClassAttendanceReportEmail({
+      courseName: "Study Skills Workshop",
+      date: "2026-12-08",
+      timeSlot: "03:00 PM - 04:00 PM",
+      teacherName: "Anita Rao",
+      teacherEmail: "anita.teacher@example.org",
+      scheduleId: "slot-skills",
+      entries: [
+        { studentName: "Rohan Sharma", status: "ABSENT" }
+      ]
+    });
+    const classReports = tables.email_log!.filter((l) => l.kind === "ATTENDANCE_CLASS_REPORT");
+    assert.equal(classReports.length, 1);
+    assert.deepEqual(classReports[0].recipients, ["anita.teacher@example.org"]);
+
+    // Daily Admin Digest rolls up ALL Present + Absent marks to tglbiz101@gmail.com
+    const digestOk = await TimedEmailScheduler.processAdminDailyDigest("2026-12-08", 8, true);
+    assert.equal(digestOk, true);
+    const digestLog = tables.email_log!.find((l) => l.kind === "ADMIN_DAILY_DIGEST");
+    assert.ok(digestLog);
+    assert.deepEqual(digestLog.recipients, ["tglbiz101@gmail.com"]);
+  });
+
+  it("6. Handles Student Edit (skipping missing emails safely), Custom List Announcements & Incomplete Student Profile Flagging", async () => {
+    // Maya (studentNoEmailId) has no email, no parent email -> sendStudentUpdatedEmail skips student/parent cleanly & still notifies Admin!
+    const mayaBefore = {
+      id: "22222222-2222-4222-8222-222222222226",
+      fullName: "Maya",
+      studentCode: "TGST002",
+      dob: "",
+      school: "",
+      grade: "Grade 5",
+      status: "ACTIVE",
+      email: "",
+      parentEmails: []
+    };
+    const mayaAfter = { ...mayaBefore, grade: "Grade 6" };
+    await sendStudentUpdatedEmail(mayaBefore, mayaAfter);
+    const stuUpdLog = tables.email_log!.find((l) => l.kind === "STUDENT_UPDATED");
+    assert.ok(stuUpdLog);
+    assert.deepEqual(stuUpdLog.recipients, ["tglbiz101@gmail.com"]);
+    assert.ok(Array.isArray(stuUpdLog.metadata?.skippedRecipients));
+    assert.ok(stuUpdLog.metadata.skippedRecipients.length >= 2);
+
+    // Attendance rollcall on student missing all emails skips silently & logs skipped status without throwing
+    const rollSkipped = await sendDailyAttendanceRollCallEmail({
+      studentName: "Maya",
+      courseName: "Middle School Robotics",
+      date: "2026-12-08",
+      status: "ABSENT",
+      studentEmail: "",
+      parentEmails: [],
+      attendancePercentage: 0
+    });
+    assert.equal(rollSkipped, false);
+    const attSkippedLog = tables.email_log!.find((l) => l.kind === "ATTENDANCE_DAILY" && l.status === "skipped");
+    assert.ok(attSkippedLog);
+
+    // Custom List Announcement (e.g. Holiday tomorrow)
+    const annRes = await broadcastAnnouncement({
+      title: "Holiday Tomorrow",
+      body: "No classes tomorrow.",
+      audience: "CUSTOM_LIST",
+      senderAdminEmail: "tglbiz101@gmail.com",
+      recipients: [
+        { email: "rohan.stu@example.org", name: "Rohan" },
+        { email: "anita.teacher@example.org", name: "Anita" }
+      ]
+    });
+    assert.equal(annRes.sentCount, 2);
+
+    // Incomplete Profile Detection
+    const rohanRecord = inMemoryStudentStore.find((s) => s.studentCode === "TGST001")!;
+    const completeProfile = computeStudentProfileCompleteness(rohanRecord);
+    assert.deepEqual(completeProfile.missingFields, []);
+    assert.equal(completeProfile.profileIncomplete, false);
+
+    const mayaIncompleteRecord = inMemoryStudentStore.find((s) => s.studentCode === "TGST002")!;
+    const incompleteProfile = computeStudentProfileCompleteness(mayaIncompleteRecord);
+    assert.equal(incompleteProfile.profileIncomplete, true);
+    assert.ok(incompleteProfile.missingFields.includes("Last Name"));
+    assert.ok(incompleteProfile.missingFields.includes("Student Email"));
+    assert.ok(incompleteProfile.missingFields.includes("Parent Email"));
+    assert.ok(incompleteProfile.missingFields.includes("Date of Birth"));
+  });
+});

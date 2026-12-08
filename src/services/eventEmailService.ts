@@ -4,6 +4,7 @@ import { dispatchMultiChannelNotification, escapeHtml } from "./notificationServ
 import { logEmail, statusFromDispatch } from "./emailLog.js";
 import { isUnsubscribed, verifyCanSpamAddress, buildUnsubscribeLink } from "./emailUnsubscribeService.js";
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 import { instituteToday, instituteNow } from "./instituteTime.js";
 import { normEmail } from "./studentAccounts.js";
 import { isRealEmail } from "../constants/domains.js";
@@ -73,7 +74,7 @@ export async function sendNewStudentRegistrationSummary(student: any): Promise<b
 export async function sendNewStudentAdminAlert(student: any): Promise<boolean> {
   const templateKey = "NEW_STUDENT_ADMIN_ALERT";
   const settings = getCachedInstituteSettings();
-  const adminEmail = process.env.ADMIN_EMAIL || settings.support_email || "tglbiz101@gmail.com";
+  const adminEmail = getPrimaryAdminEmail();
 
   const tpl = await renderTemplate(templateKey, {
     student_name: student.fullName || student.name,
@@ -267,7 +268,7 @@ export async function sendScheduleClassEvent(params: ScheduleEventInput): Promis
 
   // 3. Admin summary on cancellation
   if (params.actionType === "CLASS_CANCELLED") {
-    const adminEmail = process.env.ADMIN_EMAIL || settings.support_email || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     const subject = `⚠️ Class Cancellation Alert: ${params.courseName} (${params.dayOfWeek} ${params.timeSlot})`;
     const adminMessage = `
       Hello Admin,<br><br>
@@ -363,7 +364,7 @@ export async function sendTeacherScheduleActionNotice(params: {
   let adminNotified = false;
   if (params.eventType === "CLASS_TAKEN") {
     const settings = getCachedInstituteSettings();
-    const adminEmail = process.env.ADMIN_EMAIL || settings.support_email || "tglbiz101@gmail.com";
+    const adminEmail = getPrimaryAdminEmail();
     const subject = `Faculty Class Claimed: ${params.teacherName} took ${params.courseName} (${params.dayOfWeek} ${params.timeSlot})`;
     const adminMessage = `
       Hello Admin,<br><br>
@@ -399,12 +400,228 @@ export async function sendTeacherScheduleActionNotice(params: {
 }
 
 // ---------------------------------------------------------------------------
+// COURSE REGISTRATION (Admin Request + Accept/Reject Notification) & SCHEDULE BOOKING
+// ---------------------------------------------------------------------------
+export async function sendCourseRegistrationRequestedEmail(params: {
+  requestId: string;
+  studentName: string;
+  studentCode?: string | undefined;
+  studentGrade?: string | undefined;
+  courseName: string;
+  courseCode?: string | undefined;
+  notes?: string | undefined;
+  acceptUrl?: string | undefined;
+  rejectUrl?: string | undefined;
+  portalUrl?: string | undefined;
+}): Promise<boolean> {
+  const adminEmail = getPrimaryAdminEmail();
+  const today = instituteToday();
+  const subject = `📝 Course Registration Request: ${params.studentName} → ${params.courseName}`;
+  const actionLinks = (params.acceptUrl && params.rejectUrl)
+    ? `<div style="margin:18px 0;display:flex;gap:12px;">
+         <a href="${escapeHtml(params.acceptUrl)}" style="display:inline-block;padding:10px 18px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:bold;">✅ Accept Request</a>
+         &nbsp;
+         <a href="${escapeHtml(params.rejectUrl)}" style="display:inline-block;padding:10px 18px;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:bold;">❌ Reject Request</a>
+       </div>`
+    : "";
+  const message = `
+    Hello Admin,<br><br>
+    Student <strong>${escapeHtml(params.studentName)}</strong> (${escapeHtml(params.studentCode || "N/A")}) has submitted a free course registration request:<br><br>
+    &bull; <strong>Course:</strong> ${escapeHtml(params.courseName)}${params.courseCode ? ` (${escapeHtml(params.courseCode)})` : ""}<br>
+    &bull; <strong>Student Grade:</strong> ${escapeHtml(params.studentGrade || "Not specified")}<br>
+    &bull; <strong>Request ID:</strong> <code>${escapeHtml(params.requestId)}</code><br>
+    ${params.notes ? `&bull; <strong>Student Note:</strong> ${escapeHtml(params.notes)}<br>` : ""}
+    ${actionLinks}
+    <p style="font-size:12px;color:#475569;">Once accepted, the student will become eligible to see and reserve time slots for this course on their Schedule page.</p>
+  `;
+
+  const res = await dispatchMultiChannelNotification({
+    eventType: "ADMISSION_INQUIRY",
+    subject,
+    message,
+    ...(params.portalUrl ? { actionUrl: params.portalUrl } : {}),
+    recipients: [{ role: "ADMIN", email: adminEmail, name: "System Administrator" }]
+  });
+
+  await logEmail(
+    "COURSE_REGISTRATION_REQUESTED",
+    params.requestId,
+    today,
+    [adminEmail],
+    subject,
+    statusFromDispatch(res),
+    res.failures.join("; ") || undefined,
+    message
+  );
+  return res.success;
+}
+
+export async function sendCourseRegistrationDecisionEmail(params: {
+  requestId: string;
+  decision: "ACCEPTED" | "REJECTED";
+  studentName: string;
+  studentEmail?: string | null | undefined;
+  parentEmails?: string[] | undefined;
+  courseName: string;
+  reason?: string | undefined;
+}): Promise<boolean> {
+  const today = instituteToday();
+  const isAccepted = params.decision === "ACCEPTED";
+  const subject = isAccepted
+    ? `✅ Course Registration Accepted: ${params.courseName}`
+    : `Course Registration Update: ${params.courseName} — Rejected`;
+
+  const message = isAccepted
+    ? `Dear ${escapeHtml(params.studentName)} & Family,<br><br>Great news! Your course registration request for <strong>${escapeHtml(params.courseName)}</strong> has been <strong>ACCEPTED</strong> by the administrator.<br><br>You can now view available schedules on your Schedule page and reserve a seat using course tokens.`
+    : `Dear ${escapeHtml(params.studentName)} & Family,<br><br>Your course registration request for <strong>${escapeHtml(params.courseName)}</strong> was <strong>not approved</strong> at this time.${params.reason ? `<br><br><strong>Reason:</strong> ${escapeHtml(params.reason)}` : ""}<br><br>You may submit another request later or contact Top Grade Learning administration for guidance.`;
+
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
+  const recipients: Array<{ role: "STUDENT" | "PARENT"; email: string; name: string }> = [];
+  const seen = new Set<string>();
+
+  if (isRealEmail(params.studentEmail)) {
+    const clean = String(params.studentEmail).trim().toLowerCase();
+    seen.add(clean);
+    recipients.push({ role: "STUDENT", email: clean, name: params.studentName });
+  } else {
+    skippedRecipients.push({ role: "STUDENT", name: params.studentName, reason: "No real student email on file" });
+  }
+
+  const validParents = (params.parentEmails || []).map(normEmail).filter(isRealEmail);
+  if (validParents.length === 0) {
+    skippedRecipients.push({ role: "PARENT", name: `Parent of ${params.studentName}`, reason: "No real parent email on file" });
+  } else {
+    for (const pe of validParents) {
+      if (!seen.has(pe)) {
+        seen.add(pe);
+        recipients.push({ role: "PARENT", email: pe, name: `Parent of ${params.studentName}` });
+      }
+    }
+  }
+
+  if (recipients.length === 0) {
+    await logEmail(
+      "COURSE_REGISTRATION_DECIDED",
+      params.requestId,
+      today,
+      [],
+      subject,
+      "sent",
+      undefined,
+      `Decision ${params.decision} recorded; all recipients skipped (no real email on file).`,
+      { skippedRecipients, decision: params.decision }
+    );
+    return true;
+  }
+
+  const res = await dispatchMultiChannelNotification({
+    eventType: "ADMISSION_APPROVED",
+    subject,
+    message,
+    recipients
+  });
+  if (res.skippedRecipients) skippedRecipients.push(...res.skippedRecipients);
+
+  await logEmail(
+    "COURSE_REGISTRATION_DECIDED",
+    params.requestId,
+    today,
+    recipients.map(r => r.email),
+    subject,
+    statusFromDispatch(res),
+    res.failures.join("; ") || undefined,
+    message,
+    { skippedRecipients, decision: params.decision }
+  );
+  return res.success;
+}
+
+export async function sendScheduleRegistrationConfirmationEmail(params: {
+  enrollmentId: string;
+  studentName: string;
+  studentEmail?: string | null | undefined;
+  parentEmails?: string[] | undefined;
+  teacherName?: string | undefined;
+  teacherEmail?: string | null | undefined;
+  courseName: string;
+  dayOfWeek: string;
+  timeSlot: string;
+  room?: string | undefined;
+  locationName?: string | undefined;
+  durationHours: number;
+  remainingBalance: number;
+}): Promise<boolean> {
+  const today = instituteToday();
+  const adminEmail = getPrimaryAdminEmail();
+  const subject = `📅 Schedule Registration Confirmed: ${params.studentName} — ${params.courseName} (${params.dayOfWeek} ${params.timeSlot})`;
+  const message = `
+    Hello,<br><br>
+    A class schedule registration has been confirmed:<br><br>
+    &bull; <strong>Student:</strong> ${escapeHtml(params.studentName)}<br>
+    &bull; <strong>Course:</strong> ${escapeHtml(params.courseName)}<br>
+    &bull; <strong>Day & Time:</strong> Every ${escapeHtml(params.dayOfWeek)}, ${escapeHtml(params.timeSlot)} (${params.durationHours} hr / ${params.durationHours} token(s) reserved)<br>
+    &bull; <strong>Teacher:</strong> ${escapeHtml(params.teacherName || "Assigned Faculty")}<br>
+    &bull; <strong>Location / Room:</strong> ${escapeHtml(params.locationName || "Main Academic Center")} &mdash; ${escapeHtml(params.room || "Room 101")}<br>
+    &bull; <strong>Remaining Course Tokens:</strong> ${params.remainingBalance} token(s)<br><br>
+    This session now appears on the Attendance roster.
+  `;
+
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
+  const recipients: Array<{ role: "STUDENT" | "PARENT" | "TEACHER" | "ADMIN"; email: string; name: string }> = [];
+  const seen = new Set<string>();
+
+  const add = (role: "STUDENT" | "PARENT" | "TEACHER" | "ADMIN", email: string | null | undefined, name: string, missingReason: string) => {
+    const clean = String(email || "").trim().toLowerCase();
+    if (!isRealEmail(clean)) {
+      skippedRecipients.push({ role, name, reason: missingReason });
+      return;
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      recipients.push({ role, email: clean, name });
+    }
+  };
+
+  add("TEACHER", params.teacherEmail, params.teacherName || "Teacher", "No real teacher email on file");
+  const validParents = (params.parentEmails || []).map(normEmail).filter(isRealEmail);
+  if (validParents.length === 0) {
+    skippedRecipients.push({ role: "PARENT", name: `Parent of ${params.studentName}`, reason: "No real parent email on file" });
+  } else {
+    for (const pe of validParents) add("PARENT", pe, `Parent of ${params.studentName}`, "No real parent email on file");
+  }
+  add("STUDENT", params.studentEmail, params.studentName, "No real student email on file");
+  if (isRealEmail(adminEmail) && !seen.has(adminEmail)) {
+    seen.add(adminEmail);
+    recipients.push({ role: "ADMIN", email: adminEmail, name: "System Administrator" });
+  }
+
+  const res = recipients.length > 0
+    ? await dispatchMultiChannelNotification({ eventType: "ADMISSION_APPROVED", subject, message, recipients })
+    : { success: true, dispatchedLogs: [], sent: 0, failed: 0, simulated: 0, failures: [], skippedRecipients: [] };
+
+  if (res.skippedRecipients) skippedRecipients.push(...res.skippedRecipients);
+
+  await logEmail(
+    "SCHEDULE_REGISTRATION",
+    params.enrollmentId,
+    today,
+    recipients.map(r => r.email),
+    subject,
+    recipients.length > 0 ? statusFromDispatch(res) : "sent",
+    res.failures.join("; ") || undefined,
+    message,
+    { skippedRecipients }
+  );
+  return res.success;
+}
+
+// ---------------------------------------------------------------------------
 // EVENT 11: Announcements Broadcast (Batch, Audience, CAN-SPAM Unsubscribe)
 // ---------------------------------------------------------------------------
 export interface BroadcastAnnouncementInput {
   title: string;
   body: string;
-  audience: "ALL_PARENTS" | "ALL_STUDENTS" | "ALL_TEACHERS" | "COURSE" | "PROGRAM" | "EVERYONE" | "PARENTS" | "STUDENTS" | "TEACHERS" | "CUSTOM_EMAIL" | "SINGLE_EMAIL";
+  audience: "ALL_PARENTS" | "ALL_STUDENTS" | "ALL_TEACHERS" | "COURSE" | "PROGRAM" | "EVERYONE" | "ALL" | "PARENTS" | "STUDENTS" | "TEACHERS" | "CUSTOM_EMAIL" | "SINGLE_EMAIL" | "CUSTOM_LIST";
   targetFilter?: string | undefined; // course_id, program name, or custom email
   customEmail?: string | undefined;
   senderAdminEmail?: string | undefined;
@@ -450,14 +667,14 @@ export async function broadcastAnnouncement(input: BroadcastAnnouncementInput): 
       recipientSet.add(normEmail(rawSingleEmail));
     }
   }
-  if (aud === "ALL_TEACHERS" || aud === "TEACHERS" || aud === "EVERYONE") {
+  if (aud === "ALL_TEACHERS" || aud === "TEACHERS" || aud === "EVERYONE" || aud === "ALL") {
     const { data: teachers } = await supabaseAdmin.from("teachers").select("email").in("status", ["Active", "ACTIVE", "active"]);
     for (const t of (teachers || []) as any[]) {
       if (t.email && !t.email.endsWith("@topgrade.edu")) recipientSet.add(normEmail(t.email));
     }
   }
 
-  if (aud === "ALL_PARENTS" || aud === "PARENTS" || aud === "ALL_STUDENTS" || aud === "STUDENTS" || aud === "EVERYONE" || aud === "COURSE" || aud === "PROGRAM") {
+  if (aud === "ALL_PARENTS" || aud === "PARENTS" || aud === "ALL_STUDENTS" || aud === "STUDENTS" || aud === "EVERYONE" || aud === "ALL" || aud === "COURSE" || aud === "PROGRAM") {
     let q = supabaseAdmin.from("students").select("id, email, parent_emails, program, status").in("status", ["ACTIVE", "Active", "active", "enrolled", "Enrolled"]);
     if (aud === "PROGRAM" && input.targetFilter) {
       q = q.ilike("program", `%${input.targetFilter}%`);
@@ -478,15 +695,19 @@ export async function broadcastAnnouncement(input: BroadcastAnnouncementInput): 
       if (enrolledStudentIds && !enrolledStudentIds.has(String(st.id))) {
         continue;
       }
-      if (aud === "ALL_STUDENTS" || aud === "STUDENTS" || aud === "EVERYONE" || aud === "COURSE") {
+      if (aud === "ALL_STUDENTS" || aud === "STUDENTS" || aud === "EVERYONE" || aud === "ALL" || aud === "COURSE") {
         if (st.email && !st.email.endsWith("@topgrade.edu")) recipientSet.add(normEmail(st.email));
       }
-      if (aud === "ALL_PARENTS" || aud === "PARENTS" || aud === "EVERYONE" || aud === "PROGRAM" || aud === "COURSE") {
+      if (aud === "ALL_PARENTS" || aud === "PARENTS" || aud === "EVERYONE" || aud === "ALL" || aud === "PROGRAM" || aud === "COURSE") {
         for (const pe of (st.parent_emails || []) as string[]) {
           if (pe) recipientSet.add(normEmail(pe));
         }
       }
     }
+  }
+
+  if (aud === "EVERYONE" || aud === "ALL") {
+    recipientSet.add(getPrimaryAdminEmail());
   }
 
   const allCandidateEmails = Array.from(recipientSet).filter(isRealEmail);

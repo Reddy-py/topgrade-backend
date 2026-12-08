@@ -1,4 +1,5 @@
 import { supabaseAdmin } from "../supabase.js";
+import { getPrimaryAdminEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
 
 export interface InstituteSettings {
   id: string;
@@ -90,7 +91,7 @@ export const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
   state: process.env.INSTITUTE_STATE || "NJ",
   zip: process.env.INSTITUTE_ZIP || "08817",
   phone: process.env.INSTITUTE_PHONE || "",
-  support_email: process.env.ADMIN_EMAIL || process.env.GMAIL_USER || "tglbiz101@gmail.com",
+  support_email: getPrimaryAdminEmail(),
   currency: "usd",
   logo_url: "",
   payments_enabled: false,
@@ -101,7 +102,7 @@ export const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
   engagement_we_miss_you_enabled: true,
   zelle_display_name: "Top Grade Learning LLC",
   zelle_tag: "",
-  zelle_email: "billing@topgradelearning.com",
+  zelle_email: getPrimaryAdminEmail(),
   zelle_phone: "",
   payment_instructions_note: "Pay in your bank app using Zelle and write this code in the memo.",
   pending_order_expiry_days: 7,
@@ -127,7 +128,7 @@ export const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
   matching_date_window_days: 10,
   request_expiry_days: 7,
   overdue_reminders: false,
-  admin_notification_emails: ["tglbiz101@gmail.com"],
+  admin_notification_emails: [getPrimaryAdminEmail()],
   zelle_recipient_name: "Top Grade Learning LLC",
   zelle_instructions: "Pay in your bank app using Zelle and write this code in the memo. The institute confirms when the money arrives.",
   saved_bank_csv_mappings: {},
@@ -152,14 +153,21 @@ export function getCachedInstituteSettings(): InstituteSettings {
  */
 export function getAdminNotificationEmails(settings?: InstituteSettings): string[] {
   const s = settings || getCachedInstituteSettings();
+  const primary = getPrimaryAdminEmail();
+  const legacyInvalid = new Set([
+    "admin@topgradelearning.com",
+    "support@topgradelearning.com",
+    "billing@topgradelearning.com",
+    "billing@topgrade.org",
+    "accounts@topgradelearning.com"
+  ]);
   if (Array.isArray(s.admin_notification_emails) && s.admin_notification_emails.length > 0) {
-    const list = s.admin_notification_emails.filter(e => typeof e === "string" && e.trim());
+    const list = s.admin_notification_emails
+      .map(e => (typeof e === "string" ? e.trim().toLowerCase() : ""))
+      .filter(e => e && e.includes("@") && !isNonDeliverableAdminAlias(e) && !legacyInvalid.has(e));
     if (list.length > 0) return list;
   }
-  if (s.support_email && s.support_email.trim()) {
-    return [s.support_email.trim()];
-  }
-  return [process.env.ADMIN_EMAIL || process.env.GMAIL_USER || "tglbiz101@gmail.com"];
+  return [primary];
 }
 
 /**

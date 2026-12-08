@@ -5,7 +5,7 @@ import { ScheduleDataService, computeEndTime } from "../services/scheduleDataSer
 import { ScheduleSlotService } from "../services/scheduleSlotService.js";
 import { getNextDayOfWeekDateStr } from "../services/instituteTime.js";
 import { authenticateJwt, type AuthenticatedRequest } from "../middleware/auth.js";
-import { getAccessScope, allowsCourse } from "../services/accessScope.js";
+import { getAccessScope, allowsCourse, allowsStudent, scopeStudentIds } from "../services/accessScope.js";
 import { getInstituteSettings, updateInstituteSettings } from "../services/instituteSettingsService.js";
 import { recordDomainEvent } from "../services/domainEventService.js";
 import { inMemoryStudentStore } from "../services/studentService.js";
@@ -13,6 +13,17 @@ import { generateSequentialCode } from "../utils/idGenerator.js";
 import { dispatchMultiChannelNotification } from "../services/notificationService.js";
 import { isRealEmail } from "../constants/domains.js";
 import { parseEnv } from "../utils/parseEnv.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { logEmail, statusFromDispatch } from "../services/emailLog.js";
+import { instituteToday } from "../services/instituteTime.js";
+import { courseMatchesStudentGrade, normalizeCourseGradeLevels } from "../utils/courseEligibility.js";
+import {
+  createFreeCourseRegistrationRequest,
+  decideCourseRegistrationRequest,
+  listCourseRegistrations,
+  verifyCourseActionToken,
+  isAcceptedCourseStatus
+} from "../services/courseRegistrationService.js";
 
 const router = express.Router();
 
@@ -38,6 +49,7 @@ export interface CourseData {
   grade_category: string;
   age_group: string;
   grade_eligibility: string[];
+  grade_levels?: string[];
   duration: string;
   duration_months?: number | null;
   class_length?: number;
@@ -94,15 +106,22 @@ function mapSupabaseCourseToCourseData(c: any): CourseData {
     ? Number(c.package_price)
     : null;
 
+  const normalizedGrades = normalizeCourseGradeLevels(
+    c.grade_levels,
+    Array.isArray(materialObj.grade_eligibility) ? materialObj.grade_eligibility : c.grade_eligibility,
+    c.age_group
+  );
+
   return {
     id: c.id,
     course_code: c.course_code || "",
     name: c.name || "",
     description: c.description || "",
     category: c.required_teacher_skills || "STEM & Technology",
-    grade_category: c.age_group || "All Grades",
-    age_group: c.age_group || "All Grades",
-    grade_eligibility: Array.isArray(c.grade_eligibility) ? c.grade_eligibility : (c.age_group ? [c.age_group] : ["All Grades"]),
+    grade_category: c.age_group || (normalizedGrades.length > 0 ? normalizedGrades.join(", ") : "Unassigned"),
+    age_group: c.age_group || (normalizedGrades.length > 0 ? normalizedGrades.join(", ") : ""),
+    grade_eligibility: normalizedGrades,
+    ...(normalizedGrades.length > 0 ? { grade_levels: normalizedGrades } : { grade_levels: [] }),
     duration: c.duration || (durationMonths ? `${durationMonths} Months` : "Continuous (No End Date)"),
     duration_months: durationMonths,
     class_length: c.class_length ? Number(c.class_length) : (materialObj.class_length ? Number(materialObj.class_length) : 1),
@@ -187,14 +206,48 @@ export const getCoursesHandler = async (req: express.Request, res: express.Respo
   // Role scoping:
   // - ADMIN sees all courses
   // - TEACHER sees assigned/teaching courses
-  // - STUDENT & PARENT can browse all active courses so they can purchase tokens and register for classes (strip private student mappings)
+  // - STUDENT sees ONLY non-archived courses matching their profile grade level (backend enforced)
+  // - PARENT sees active courses (optionally filtered by ?studentId=... child's grade)
   const user = (req as AuthenticatedRequest).user;
+  let targetStudentId = typeof req.query.studentId === "string" ? req.query.studentId.trim() : "";
+
   if (user && user.role !== "ADMIN") {
     if (user.role === "TEACHER") {
       const scope = await getAccessScope(user);
       if (!scope.unrestricted) {
         list = list.filter(c => allowsCourse(scope, c.id, c.course_code, c.name));
       }
+    } else if (user.role === "STUDENT") {
+      const scope = await getAccessScope(user);
+      const primaryStudentId = scopeStudentIds(scope)[0] || "";
+      targetStudentId = primaryStudentId;
+      let studentGrade = "";
+
+      if (primaryStudentId) {
+        const memStudent = inMemoryStudentStore.find(s => s.id === primaryStudentId || s.studentCode === primaryStudentId);
+        if (memStudent?.grade) {
+          studentGrade = memStudent.grade;
+        } else {
+          try {
+            const { data: stuRow } = await supabaseAdmin
+              .from("students")
+              .select("grade")
+              .eq("id", primaryStudentId)
+              .maybeSingle();
+            if (stuRow?.grade) studentGrade = String(stuRow.grade);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      list = list
+        .filter(c => String(c.status || "Active").toLowerCase() !== "archived")
+        .filter(c => courseMatchesStudentGrade(c, studentGrade))
+        .map(c => ({
+          ...c,
+          mapped_students: [],
+        }));
     } else {
       list = list
         .filter(c => String(c.status || "Active").toLowerCase() !== "archived")
@@ -202,7 +255,46 @@ export const getCoursesHandler = async (req: express.Request, res: express.Respo
           ...c,
           mapped_students: [],
         }));
+
+      if (targetStudentId) {
+        let childGrade = "";
+        const memChild = inMemoryStudentStore.find(s => s.id === targetStudentId || s.studentCode === targetStudentId);
+        if (memChild?.grade) childGrade = memChild.grade;
+        else {
+          try {
+            const { data: stuRow } = await supabaseAdmin.from("students").select("grade").eq("id", targetStudentId).maybeSingle();
+            if (stuRow?.grade) childGrade = String(stuRow.grade);
+          } catch {}
+        }
+        if (childGrade) {
+          list = list.filter(c => courseMatchesStudentGrade(c, childGrade));
+        }
+      }
     }
+  }
+
+  // Attach course registration status for the active student if applicable
+  if (targetStudentId) {
+    const regs = await listCourseRegistrations({ studentId: targetStudentId });
+    list = list.map(c => {
+      const forCourse = regs.filter(r => r.course_id === c.id);
+      const accepted = forCourse.find(r => isAcceptedCourseStatus(r.status));
+      const pending = forCourse.find(r => String(r.status).toUpperCase() === "PENDING");
+      const rejected = forCourse.find(r => String(r.status).toUpperCase() === "REJECTED");
+      const activeReg = accepted || pending || rejected;
+      const registrationStatus = accepted
+        ? "ACCEPTED"
+        : pending
+        ? "PENDING"
+        : rejected
+        ? "REJECTED"
+        : "NONE";
+      return {
+        ...c,
+        registration_status: registrationStatus,
+        ...(activeReg?.id ? { registration_request_id: activeReg.id } : {})
+      };
+    });
   }
 
   res.status(200).json({
@@ -681,7 +773,7 @@ async function broadcastCourseLifecycleEmail(
   category?: string
 ): Promise<void> {
   try {
-    const adminEmail = parseEnv("ADMIN_EMAIL", "tglbiz101@gmail.com")!;
+    const adminEmail = getPrimaryAdminEmail();
     const recipients: Array<{ role: "ADMIN" | "STUDENT" | "PARENT"; email: string; name: string }> = [
       { role: "ADMIN", email: adminEmail, name: "TopGrade Administrator" }
     ];
@@ -781,9 +873,11 @@ export const createCourseHandler = async (req: express.Request, res: express.Res
 
     const classLength = Math.max(1, Math.min(2, Number(c.class_length ?? c.classLength ?? 1) || 1));
 
-    const gradeEligibility: string[] = Array.isArray(c.grade_eligibility) 
-      ? c.grade_eligibility 
-      : (Array.isArray(c.grade_levels) ? c.grade_levels : (Array.isArray(c.gradeLevels) ? c.gradeLevels : []));
+    const gradeEligibility = normalizeCourseGradeLevels(
+      c.grade_levels ?? c.gradeLevels,
+      c.grade_eligibility ?? c.gradeEligibility,
+      c.age_group ?? c.ageGroup ?? c.gradeCategory
+    );
 
     const resolvedDuration = c.duration
       ? String(c.duration).trim()
@@ -813,6 +907,7 @@ export const createCourseHandler = async (req: express.Request, res: express.Res
       fee: packagePrice || (hourlyRate ? hourlyRate * (packageHours || 1) : 1),
       max_students: c.maxStudents ? parseInt(c.maxStudents) : (c.max_students ? parseInt(c.max_students) : 20),
       required_teacher_skills: c.category.trim(),
+      ...(gradeEligibility.length > 0 ? { grade_levels: gradeEligibility, age_group: gradeEligibility.join(", ") } : {}),
       status: c.status || "Active",
       course_material: JSON.stringify(materialObj)
     };
@@ -823,12 +918,13 @@ export const createCourseHandler = async (req: express.Request, res: express.Res
       .select()
       .single();
 
-    if (error && (error.message.includes("duration_months") || error.message.includes("package_hours") || error.message.includes("package_price") || error.message.includes("hourly_rate") || error.message.includes("class_length"))) {
+    if (error && (error.message.includes("duration_months") || error.message.includes("package_hours") || error.message.includes("package_price") || error.message.includes("hourly_rate") || error.message.includes("class_length") || error.message.includes("grade_levels") || error.message.includes("age_group"))) {
       delete courseRow.duration_months;
       delete courseRow.package_hours;
       delete courseRow.package_price;
       delete courseRow.hourly_rate;
       delete courseRow.class_length;
+      delete courseRow.grade_levels;
       const retry = await supabaseAdmin.from("courses").insert([courseRow]).select().single();
       data = retry.data;
       error = retry.error;
@@ -1035,8 +1131,17 @@ export const editCourseHandler = async (req: express.Request, res: express.Respo
   if (c.schedule !== undefined) {
     materialObj.schedule = c.schedule;
   }
-  if (c.gradeEligibility !== undefined || c.grade_eligibility !== undefined) {
-    materialObj.grade_eligibility = c.gradeEligibility || c.grade_eligibility;
+  if (c.gradeEligibility !== undefined || c.grade_eligibility !== undefined || c.grade_levels !== undefined || c.gradeLevels !== undefined) {
+    const normalized = normalizeCourseGradeLevels(
+      c.grade_levels ?? c.gradeLevels,
+      c.gradeEligibility ?? c.grade_eligibility,
+      c.ageGroup ?? c.gradeCategory
+    );
+    materialObj.grade_eligibility = normalized;
+    updateRow.grade_levels = normalized;
+    if (normalized.length > 0 && !c.ageGroup && !c.gradeCategory) {
+      updateRow.age_group = normalized.join(", ");
+    }
   }
 
   updateRow.course_material = JSON.stringify(materialObj);
@@ -1120,6 +1225,71 @@ export const editCourseHandler = async (req: express.Request, res: express.Respo
   }
 
   const updatedCourse = mapSupabaseCourseToCourseData(updatedData);
+  const previousCourse = mapSupabaseCourseToCourseData(existingCourse as Record<string, unknown>);
+
+  const watchedCourseFields: Array<{ key: keyof CourseData; label: string }> = [
+    { key: "name", label: "Course Name" },
+    { key: "description", label: "Description" },
+    { key: "category", label: "Category" },
+    { key: "grade_levels", label: "Grade Levels" },
+    { key: "grade_eligibility", label: "Grade Eligibility" },
+    { key: "age_group", label: "Age Group" },
+    { key: "duration", label: "Duration" },
+    { key: "duration_months", label: "Duration (Months)" },
+    { key: "class_length", label: "Class Length" },
+    { key: "package_hours", label: "Package Hours" },
+    { key: "package_price", label: "Package Price" },
+    { key: "hourly_rate", label: "Hourly Rate" },
+    { key: "fee", label: "Fee" },
+    { key: "max_students", label: "Max Students" },
+    { key: "status", label: "Status" },
+    { key: "assigned_teachers", label: "Assigned Teachers" },
+    { key: "schedule", label: "Schedule" }
+  ];
+
+  const changedFields: string[] = [];
+  const prevRecord = previousCourse as unknown as Record<string, unknown>;
+  const updRecord = updatedCourse as unknown as Record<string, unknown>;
+  for (const field of watchedCourseFields) {
+    const beforeVal = JSON.stringify(prevRecord[field.key] ?? null);
+    const afterVal = JSON.stringify(updRecord[field.key] ?? null);
+    if (beforeVal !== afterVal) {
+      changedFields.push(`${field.label}: ${beforeVal} -> ${afterVal}`);
+    }
+  }
+
+  if (changedFields.length > 0) {
+    const adminEmail = getPrimaryAdminEmail();
+    const subject = `Course Updated: ${updatedCourse.name} (${updatedCourse.course_code})`;
+    const html = `
+      <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
+        <h2 style="margin: 0 0 8px;">Course Updated</h2>
+        <p><strong>${updatedCourse.name}</strong> (${updatedCourse.course_code}) was updated by an administrator.</p>
+        <ul>
+          ${changedFields.map((c) => `<li><code>${c}</code></li>`).join("")}
+        </ul>
+      </div>
+    `;
+    void dispatchMultiChannelNotification({
+      eventType: "ADMISSION_INQUIRY",
+      recipients: [{ role: "ADMIN", email: adminEmail, name: "System Administrator" }],
+      subject,
+      message: html
+    })
+      .then((dispatchRes) =>
+        logEmail(
+          "COURSE_UPDATED",
+          updatedCourse.id,
+          instituteToday(),
+          [adminEmail],
+          subject,
+          statusFromDispatch(dispatchRes),
+          dispatchRes.failures.join("; ") || undefined,
+          changedFields.join("; ")
+        )
+      )
+      .catch((err) => console.error("[CourseEditEmail] Failed:", err));
+  }
 
   void recordDomainEvent({
     type: "course.updated",
@@ -1428,5 +1598,176 @@ router.post("/:id/archive", archiveCourseHandler);
 router.put("/:id/archive", archiveCourseHandler);
 router.delete("/:id", deleteCourseHandler);
 router.delete("/delete/:id", deleteCourseHandler);
+
+// ============================================================================
+// FREE COURSE REGISTRATION REQUESTS (Course-Level -> Admin Accept/Reject)
+// ============================================================================
+router.get("/registration-requests", async (req: express.Request, res: express.Response): Promise<any> => {
+  try {
+    const authUser = (req as AuthenticatedRequest).user;
+    if (!authUser) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+    const status = typeof req.query.status === "string" ? req.query.status : undefined;
+    const courseId = typeof req.query.courseId === "string" ? req.query.courseId : undefined;
+
+    if (authUser.role === "ADMIN") {
+      const requests = await listCourseRegistrations({
+        ...(status ? { status } : {}),
+        ...(courseId ? { courseId } : {})
+      });
+      return res.json({ success: true, count: requests.length, data: requests });
+    }
+
+    const scope = await getAccessScope(authUser);
+    const allForStatus = await listCourseRegistrations({
+      ...(status ? { status } : {}),
+      ...(courseId ? { courseId } : {})
+    });
+    const filtered = scope.unrestricted
+      ? allForStatus
+      : allForStatus.filter((r) => allowsStudent(scope, r.student_id));
+    return res.json({ success: true, count: filtered.length, data: filtered });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to list registration requests." });
+  }
+});
+
+router.post("/:courseId/register-request", async (req: express.Request, res: express.Response): Promise<any> => {
+  try {
+    const authUser = (req as AuthenticatedRequest).user;
+    if (!authUser) {
+      return res.status(401).json({ success: false, message: "Authentication required." });
+    }
+
+    const courseId = String(req.params.courseId || "").trim();
+    const scope = await getAccessScope(authUser);
+    const scopedIds = scopeStudentIds(scope);
+    let studentId = String(req.body?.studentId || req.body?.student_id || "").trim();
+
+    if (authUser.role === "STUDENT") {
+      studentId = scopedIds[0] || "";
+    } else if (authUser.role === "PARENT") {
+      if (!studentId) {
+        studentId = scopedIds[0] || "";
+      } else if (!allowsStudent(scope, studentId)) {
+        return res.status(403).json({ success: false, message: "You can only register your own children." });
+      }
+    }
+
+    if (!studentId) {
+      return res.status(400).json({ success: false, message: "Student ID could not be resolved for registration." });
+    }
+
+    const forwardedProto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol;
+    const host = req.get("host");
+    const actionBaseUrl = host ? `${forwardedProto}://${host}` : undefined;
+
+    const result = await createFreeCourseRegistrationRequest({
+      studentId,
+      courseId,
+      ...(req.body?.notes ? { notes: String(req.body.notes) } : {}),
+      ...(actionBaseUrl ? { actionBaseUrl } : {}),
+      callerRole: authUser.role,
+      inMemoryCourses
+    });
+
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
+      ...(result.request ? { data: result.request } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to submit course registration." });
+  }
+});
+
+router.post("/registration-requests/:requestId/accept", async (req: express.Request, res: express.Response): Promise<any> => {
+  try {
+    const authUser = (req as AuthenticatedRequest).user;
+    if (!authUser || authUser.role !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only administrators can accept course registrations." });
+    }
+    const result = await decideCourseRegistrationRequest({
+      requestId: String(req.params.requestId),
+      decision: "ACCEPTED",
+      reviewedBy: authUser.email || getPrimaryAdminEmail(),
+      ...(req.body?.reason ? { reason: String(req.body.reason) } : {})
+    });
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
+      ...(result.request ? { data: result.request } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to accept registration." });
+  }
+});
+
+router.post("/registration-requests/:requestId/reject", async (req: express.Request, res: express.Response): Promise<any> => {
+  try {
+    const authUser = (req as AuthenticatedRequest).user;
+    if (!authUser || authUser.role !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only administrators can reject course registrations." });
+    }
+    const result = await decideCourseRegistrationRequest({
+      requestId: String(req.params.requestId),
+      decision: "REJECTED",
+      reviewedBy: authUser.email || getPrimaryAdminEmail(),
+      ...(req.body?.reason ? { reason: String(req.body.reason) } : {})
+    });
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
+      ...(result.request ? { data: result.request } : {})
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to reject registration." });
+  }
+});
+
+router.get("/registration-requests/:requestId/email-action", async (req: express.Request, res: express.Response): Promise<any> => {
+  const requestId = String(req.params.requestId || "").trim();
+  const decisionRaw = String(req.query.decision || "").toUpperCase();
+  const decision = decisionRaw === "ACCEPT" || decisionRaw === "REJECT" ? decisionRaw : null;
+  const exp = Number(req.query.exp);
+  const sig = String(req.query.sig || "").trim();
+
+  if (!decision || !verifyCourseActionToken(requestId, decision, exp, sig)) {
+    return res.status(403).send(`
+      <html><body style="font-family:Arial,sans-serif;padding:32px;background:#f8fafc;">
+        <div style="max-width:520px;margin:auto;background:#fff;padding:24px;border-radius:12px;border:1px solid #fecaca;">
+          <h2 style="color:#b91c1c;margin-top:0;">Invalid or Expired Approval Link</h2>
+          <p>This course registration decision link is invalid or has expired. Please review pending requests from the TopGrade Admin Portal.</p>
+        </div>
+      </body></html>
+    `);
+  }
+
+  const outcome = await decideCourseRegistrationRequest({
+    requestId,
+    decision: decision === "ACCEPT" ? "ACCEPTED" : "REJECTED",
+    reviewedBy: `email-action (${getPrimaryAdminEmail()})`
+  });
+
+  const bgColor = outcome.ok ? (decision === "ACCEPT" ? "#ecfdf5" : "#fef2f2") : "#fffbeb";
+  const borderColor = outcome.ok ? (decision === "ACCEPT" ? "#a7f3d0" : "#fecaca") : "#fde68a";
+  const titleColor = outcome.ok ? (decision === "ACCEPT" ? "#047857" : "#b91c1c") : "#b45309";
+  const title = outcome.ok
+    ? decision === "ACCEPT"
+      ? "Course Registration Accepted"
+      : "Course Registration Rejected"
+    : "Notice";
+
+  return res.status(outcome.statusCode).send(`
+    <html><body style="font-family:Arial,sans-serif;padding:32px;background:#f8fafc;">
+      <div style="max-width:520px;margin:auto;background:${bgColor};padding:24px;border-radius:12px;border:1px solid ${borderColor};">
+        <h2 style="color:${titleColor};margin-top:0;">${title}</h2>
+        <p style="color:#0f172a;">${outcome.message}</p>
+        <p style="font-size:13px;color:#475569;">The student and parent have been notified by email.</p>
+      </div>
+    </body></html>
+  `);
+});
 
 export default router;

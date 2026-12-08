@@ -3,6 +3,8 @@ import { instituteTimezone } from "./instituteTime.js";
 import { recordDomainEvent } from "./domainEventService.js";
 import { applyTokens, getBalances } from "./tokenService.js";
 import { generateSequentialCode } from "../utils/idGenerator.js";
+import { isStudentAcceptedForCourse } from "./courseRegistrationService.js";
+import { sendScheduleClassEvent } from "./eventEmailService.js";
 
 export const inMemoryScheduleStore: any[] = [];
 
@@ -573,10 +575,9 @@ export class ScheduleSlotService {
   }
 
   /**
-   * Cancels a schedule slot and ends enrollments.
-   * R4 & R5: Cancelling a slot deducts 0 hours and preserves student wallet hours.
+   * Cancels a schedule slot, ends enrollments, ALWAYS refunds reserved tokens, and notifies attendees.
    */
-  static async cancelSlot(slotId: string, _cancelledBy?: string, reason?: string) {
+  static async cancelSlot(slotId: string, cancelledBy?: string, reason?: string) {
     const { data: slot, error: sErr } = await supabaseAdmin
       .from("schedules")
       .select("*")
@@ -592,11 +593,12 @@ export class ScheduleSlotService {
 
     const { data: enrollments } = await supabaseAdmin
       .from("student_enrollments")
-      .select("id, student_id")
+      .select("id, student_id, course_id, hours_total, students(id, name, email, parent_emails)")
       .eq("slot_id", slotId)
       .in("status", ["ACTIVE", "PAUSED_NO_HOURS"]);
 
-    const count = enrollments ? enrollments.length : 0;
+    const enrList = enrollments || [];
+    const count = enrList.length;
 
     await supabaseAdmin
       .from("student_enrollments")
@@ -610,6 +612,53 @@ export class ScheduleSlotService {
       .eq("schedule_id", slotId)
       .eq("status", "scheduled");
 
+    let tokensReleased = 0;
+    const notifyStudents: Array<{ id: string; name: string; email?: string; parentEmails?: string[] }> = [];
+
+    for (const enr of enrList as any[]) {
+      const qty = Math.max(1, Math.round(Number(enr.hours_total || slot.duration_hours || 1)));
+      try {
+        const refund = await applyTokens({
+          studentId: enr.student_id,
+          courseId: String(enr.course_id || slot.course_id),
+          delta: qty,
+          reason: "REFUND",
+          ref: `cancel-booking:${enr.id}`,
+          note: reason ? `Slot cancelled: ${reason}` : `Schedule slot cancelled (+${qty} token(s) refunded)`,
+          by: cancelledBy || "admin"
+        });
+        if (refund.applied) {
+          tokensReleased += qty;
+        }
+      } catch (refErr: any) {
+        console.warn("[cancelSlot] Token refund notice:", refErr?.message);
+      }
+
+      const stuObj = Array.isArray(enr.students) ? enr.students[0] : enr.students;
+      if (stuObj) {
+        notifyStudents.push({
+          id: String(stuObj.id || enr.student_id || ""),
+          name: stuObj.name || "Student",
+          ...(stuObj.email ? { email: stuObj.email } : {}),
+          parentEmails: Array.isArray(stuObj.parent_emails) ? stuObj.parent_emails : []
+        });
+      }
+    }
+
+    if (notifyStudents.length > 0) {
+      void sendScheduleClassEvent({
+        actionType: "CLASS_CANCELLED",
+        courseName: slot.course_name || "Class",
+        dayOfWeek: slot.day_of_week || "",
+        timeSlot: slot.time_slot || `${slot.start_time || ""} - ${slot.end_time || ""}`,
+        room: slot.notes || "Room 101",
+        teacherName: slot.teacher_name || "Instructor",
+        ...(slot.teacher_email ? { teacherEmail: slot.teacher_email } : {}),
+        students: notifyStudents,
+        cancellationReason: reason || "Schedule slot cancelled by administrator (reserved tokens refunded)"
+      }).catch(() => undefined);
+    }
+
     void recordDomainEvent({
       type: "slot.cancelled",
       entity: "schedules",
@@ -617,7 +666,8 @@ export class ScheduleSlotService {
       payload: {
         course_id: slot.course_id,
         course_name: slot.course_name,
-        affected_students: enrollments,
+        affected_students: enrList,
+        tokens_released: tokensReleased,
         reason
       }
     });
@@ -625,15 +675,16 @@ export class ScheduleSlotService {
     return {
       success: true,
       bookingsCancelled: count,
-      tokensReleased: 0
+      tokensReleased
     };
   }
 
   /**
-   * Enrolls a student in a slot adhering strictly to R2:
-   * Course active, slot active + free seat, grade range match, hours balance >= slot duration, no collision.
+   * Enrolls a student in a slot:
+   * Requires accepted course registration, active slot + free seat, hours balance >= slot duration.
+   * Deducts reserved tokens atomically and rolls back enrollment cleanly on failure.
    */
-  static async bookSlot(studentId: string, slotId: string) {
+  static async bookSlot(studentId: string, slotId: string, opts?: { skipApprovalCheck?: boolean }) {
     const { data: slot, error: sErr } = await supabaseAdmin
       .from("schedules")
       .select("*")
@@ -650,6 +701,26 @@ export class ScheduleSlotService {
       .single();
     if (!course || course.status === "archived") {
       throw new Error("Associated course is archived or inactive.");
+    }
+
+    if (!opts?.skipApprovalCheck) {
+      const accepted = await isStudentAcceptedForCourse(studentId, String(slot.course_id));
+      let hasExistingCourseEnrollment = false;
+      if (!accepted) {
+        const { data: priorCourseEnr } = await supabaseAdmin
+          .from("student_enrollments")
+          .select("id")
+          .eq("student_id", studentId)
+          .eq("course_id", slot.course_id)
+          .in("status", ["ACTIVE", "COMPLETED"])
+          .limit(1);
+        hasExistingCourseEnrollment = Boolean(priorCourseEnr && priorCourseEnr.length > 0);
+      }
+      if (!accepted && !hasExistingCourseEnrollment) {
+        throw new Error(
+          `Your registration for '${slot.course_name || course.name}' must be accepted by an administrator before booking a schedule slot.`
+        );
+      }
     }
 
     // Check capacity: count of ACTIVE enrollments + PAUSED within 14-day hold
@@ -726,16 +797,27 @@ export class ScheduleSlotService {
       throw new Error(`Enrollment failed: ${enrErr.message}`);
     }
 
-    // Deduct 1 token (for 1hr) or 2 tokens (for 2hr) immediately on schedule registration
-    const deduction = await applyTokens({
-      studentId,
-      courseId: String(slot.course_id),
-      delta: -requiredTokens,
-      reason: "ADJUSTMENT",
-      ref: `booking:${enrollmentId}`,
-      note: `Class registration: ${slot.course_name || course?.name || "Course"} (${slot.day_of_week || ""} ${slot.time_slot || ""}) — ${requiredTokens} token(s)`,
-      by: "schedule-booking",
-    });
+    // Deduct 1 token (for 1hr) or 2 tokens (for 2hr) immediately on schedule registration; rollback enrollment on failure
+    let deduction: { balance: number; applied: boolean };
+    try {
+      deduction = await applyTokens({
+        studentId,
+        courseId: String(slot.course_id),
+        delta: -requiredTokens,
+        reason: "ADJUSTMENT",
+        ref: `booking:${enrollmentId}`,
+        note: `Class registration: ${slot.course_name || course?.name || "Course"} (${slot.day_of_week || ""} ${slot.time_slot || ""}) — ${requiredTokens} token(s)`,
+        by: "schedule-booking",
+      });
+    } catch (tokErr: any) {
+      await supabaseAdmin.from("student_enrollments").delete().eq("id", enrollmentId);
+      throw new Error(tokErr?.message || "Failed to reserve tokens for booking.");
+    }
+
+    if (!deduction.applied) {
+      await supabaseAdmin.from("student_enrollments").delete().eq("id", enrollmentId);
+      throw new Error("Could not reserve tokens for this class booking.");
+    }
 
     try {
       await supabaseAdmin
@@ -767,9 +849,9 @@ export class ScheduleSlotService {
   }
 
   /**
-   * Cancels a student's enrollment in a slot, refunding tokens when cancelled by admin or >= 24h in advance.
+   * Cancels a student's enrollment in a slot and ALWAYS refunds reserved tokens back to their course wallet.
    */
-  static async cancelBooking(bookingId: string, cancelledBy?: string, reason?: string, isAdminCancel = false) {
+  static async cancelBooking(bookingId: string, cancelledBy?: string, reason?: string, _isAdminCancel = false) {
     const { data: enr, error } = await supabaseAdmin
       .from("student_enrollments")
       .select("*")
@@ -786,7 +868,7 @@ export class ScheduleSlotService {
       .update({ status: "ENDED", end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
       .eq("id", bookingId);
 
-    // Refund tokens reserved at registration when cancelled >= 24h ahead or by Admin
+    // Always refund reserved booking tokens when a student unregisters or admin removes booking (per A3)
     let tokensReleased = 0;
     try {
       const { data: bookingDebit } = await supabaseAdmin
@@ -795,33 +877,44 @@ export class ScheduleSlotService {
         .eq("ref", `booking:${bookingId}`)
         .maybeSingle();
 
-      if (bookingDebit) {
-        let canRefund = isAdminCancel;
-        if (!canRefund) {
-          const { data: slot } = await supabaseAdmin.from("schedules").select("start_at").eq("id", enr.slot_id).maybeSingle();
-          const startMs = slot?.start_at ? new Date(slot.start_at).getTime() : 0;
-          if (!startMs || startMs < Date.now()) {
-            // Recurring weekly slot with initial start_at in the past: treat as upcoming next week (>=24h refund eligible)
-            canRefund = true;
-          } else {
-            const hoursUntil = (startMs - Date.now()) / (1000 * 3600);
-            canRefund = hoursUntil >= 24;
-          }
-        }
+      const qty = Math.max(1, Math.round(Number(enr.hours_total || 1)));
+      if (bookingDebit || enr.hours_total) {
+        const r = await applyTokens({
+          studentId: enr.student_id,
+          courseId: enr.course_id,
+          delta: qty,
+          reason: "REFUND",
+          ref: `cancel-booking:${bookingId}`,
+          note: reason ? `Booking cancelled: ${reason}` : `Class registration cancelled (+${qty} token(s) refunded)`,
+          by: cancelledBy || "portal",
+        });
+        if (r.applied) tokensReleased = qty;
+      }
+    } catch {}
 
-        if (canRefund) {
-          const qty = Math.max(1, Math.round(Number(enr.hours_total || 1)));
-          const r = await applyTokens({
-            studentId: enr.student_id,
-            courseId: enr.course_id,
-            delta: qty,
-            reason: "REFUND",
-            ref: `cancel-booking:${bookingId}`,
-            note: reason ? `Booking cancelled: ${reason}` : `Class registration cancelled (+${qty} token(s) refunded)`,
-            by: cancelledBy || "portal",
-          });
-          if (r.applied) tokensReleased = qty;
-        }
+    // Notify student/parents of schedule unregistration / cancellation (non-blocking)
+    try {
+      const [{ data: stuRow }, { data: slotRow }] = await Promise.all([
+        supabaseAdmin.from("students").select("id, name, email, parent_emails").eq("id", enr.student_id).maybeSingle(),
+        supabaseAdmin.from("schedules").select("*").eq("id", enr.slot_id).maybeSingle()
+      ]);
+      if (stuRow && slotRow) {
+        void sendScheduleClassEvent({
+          actionType: "CLASS_CANCELLED",
+          courseName: slotRow.course_name || "Class",
+          dayOfWeek: slotRow.day_of_week || "",
+          timeSlot: slotRow.time_slot || `${slotRow.start_time || ""} - ${slotRow.end_time || ""}`,
+          room: slotRow.notes || "Room 101",
+          teacherName: slotRow.teacher_name || "Instructor",
+          ...(slotRow.teacher_email ? { teacherEmail: slotRow.teacher_email } : {}),
+          students: [{
+            id: stuRow.id,
+            name: stuRow.name || "Student",
+            ...(stuRow.email ? { email: stuRow.email } : {}),
+            parentEmails: Array.isArray(stuRow.parent_emails) ? stuRow.parent_emails : []
+          }],
+          cancellationReason: reason || `Schedule registration cancelled (${tokensReleased} token(s) refunded to course wallet)`
+        }).catch(() => undefined);
       }
     } catch {}
 
@@ -840,9 +933,7 @@ export class ScheduleSlotService {
     return {
       success: true,
       tokensReleased,
-      policy: tokensReleased > 0
-        ? "Cancelled in advance: tokens refunded to course wallet"
-        : "Unused hours preserved on student wallet"
+      policy: "Cancelled: reserved tokens refunded to course wallet"
     };
   }
 
@@ -887,103 +978,7 @@ export class ScheduleSlotService {
 
     if (attErr || !att) throw new Error("Attendance record not found.");
 
-    const slot = att.schedules;
-    const durHours = Number(slot?.duration_hours || 1.0);
     const prevStatus = att.status;
-
-    // Prevent double deduction when tokens were already deducted at schedule registration
-    let prepaidAtBooking = false;
-    try {
-      const { data: enrs } = await supabaseAdmin
-        .from("student_enrollments")
-        .select("id")
-        .eq("student_id", att.student_id)
-        .eq("slot_id", att.schedule_id)
-        .in("status", ["ACTIVE", "COMPLETED"]);
-      if (enrs && enrs.length > 0) {
-        const refs = enrs.map((e: any) => `booking:${e.id}`);
-        const { data: debits } = await supabaseAdmin
-          .from("token_ledger")
-          .select("id")
-          .in("ref", refs)
-          .limit(1);
-        if (debits && debits.length > 0) prepaidAtBooking = true;
-      }
-    } catch {}
-
-    if (!prepaidAtBooking && status === "present" && prevStatus !== "present") {
-      await supabaseAdmin.from("token_ledger").insert({
-        student_id: att.student_id,
-        course_id: slot?.course_id || "general",
-        delta: -durHours,
-        reason: "CLASS_ATTENDED",
-        ref: `att:${attendanceId}`,
-        note: remarks || `Class attended (${durHours} hr deducted)`,
-        created_by: markedBy || "faculty"
-      });
-
-      const { data: w } = await supabaseAdmin
-        .from("token_wallets")
-        .select("balance")
-        .eq("student_id", att.student_id)
-        .eq("course_id", slot?.course_id || "general")
-        .maybeSingle();
-
-      const newBal = (w ? Number(w.balance) : 0) - durHours;
-      await supabaseAdmin
-        .from("token_wallets")
-        .upsert({
-          student_id: att.student_id,
-          course_id: slot?.course_id || "general",
-          balance: newBal,
-          updated_at: new Date().toISOString()
-        });
-
-      if (newBal < durHours) {
-        await supabaseAdmin
-          .from("student_enrollments")
-          .update({ status: "PAUSED_NO_HOURS", paused_at: new Date().toISOString() })
-          .eq("student_id", att.student_id)
-          .eq("slot_id", att.schedule_id)
-          .eq("status", "ACTIVE");
-      }
-    } else if (!prepaidAtBooking && prevStatus === "present" && status !== "present") {
-      await supabaseAdmin.from("token_ledger").insert({
-        student_id: att.student_id,
-        course_id: slot?.course_id || "general",
-        delta: durHours,
-        reason: "ADJUSTMENT",
-        ref: `att-rev:${attendanceId}`,
-        note: remarks || `Attendance corrected from present to ${status} (+${durHours} hr restored)`,
-        created_by: markedBy || "faculty"
-      });
-
-      const { data: w } = await supabaseAdmin
-        .from("token_wallets")
-        .select("balance")
-        .eq("student_id", att.student_id)
-        .eq("course_id", slot?.course_id || "general")
-        .maybeSingle();
-
-      const newBal = (w ? Number(w.balance) : 0) + durHours;
-      await supabaseAdmin
-        .from("token_wallets")
-        .upsert({
-          student_id: att.student_id,
-          course_id: slot?.course_id || "general",
-          balance: newBal,
-          updated_at: new Date().toISOString()
-        });
-
-      if (newBal >= durHours) {
-        await supabaseAdmin
-          .from("student_enrollments")
-          .update({ status: "ACTIVE", paused_at: null })
-          .eq("student_id", att.student_id)
-          .eq("slot_id", att.schedule_id)
-          .eq("status", "PAUSED_NO_HOURS");
-      }
-    }
 
     await supabaseAdmin
       .from("attendance")
@@ -1004,48 +999,14 @@ export class ScheduleSlotService {
         student_id: att.student_id,
         status,
         prev_status: prevStatus,
-        hours_deducted: status === "present" ? durHours : 0
+        hours_deducted: 0
       }
     });
-
-    if (status === "present" && prevStatus !== "present") {
-      const { data: wCheck } = await supabaseAdmin
-        .from("token_wallets")
-        .select("balance")
-        .eq("student_id", att.student_id)
-        .eq("course_id", slot?.course_id || "general")
-        .maybeSingle();
-
-      if (wCheck && Number(wCheck.balance) < durHours) {
-        void recordDomainEvent({
-          type: "enrollment.paused",
-          entity: "student_enrollments",
-          entity_id: att.schedule_id,
-          payload: {
-            slot_id: att.schedule_id,
-            student_id: att.student_id,
-            course_id: slot?.course_id || "general",
-            remaining_hours: Number(wCheck.balance)
-          }
-        });
-      }
-    } else if (!prepaidAtBooking && prevStatus === "present" && status !== "present") {
-      void recordDomainEvent({
-        type: "enrollment.resumed",
-        entity: "student_enrollments",
-        entity_id: att.schedule_id,
-        payload: {
-          slot_id: att.schedule_id,
-          student_id: att.student_id,
-          course_id: slot?.course_id || "general"
-        }
-      });
-    }
 
     return {
       success: true,
       status,
-      tokensAffected: status === "present" ? -durHours : (prevStatus === "present" ? durHours : 0)
+      tokensAffected: 0
     };
   }
 

@@ -156,7 +156,11 @@ app.use("/api/teachers", routeGuard("teachers", [
   { method: "PUT", path: /^\/(edit\/)?[^/]+\/?$/, permission: "teachers.view" },
   { method: "POST", path: /^\/(respond-course\/[^/]+|onboarding-waiver)\/?$/, permission: "dashboard.view" },
 ]));
-app.use("/api/courses", routeGuard("courses"));
+app.use("/api/courses", routeGuard("courses", [
+  { method: "GET", path: /^\/registration-requests\/[^/]+\/email-action\/?$/, permission: "PUBLIC" },
+  { method: "GET", path: /^\/registration-requests\/?$/, permission: "courses.view" },
+  { method: "POST", path: /^\/[^/]+\/register-request\/?$/, permission: "courses.view" },
+]));
 app.use(["/api/schedules", "/api/schedule"], routeGuard("classes", [
   { method: "GET", path: /^\/existing-courses\/?$/, permission: "classes.create" },
   { method: "GET", path: /^\/teacher\/[^/]+\/roster\/?$/, permission: "attendance.create" },
@@ -190,6 +194,8 @@ app.use("/api/session-qr", routeGuard("attendance", [
 app.use("/api/enrollments", routeGuard("students.create", [
   { method: "GET", path: /^\/student\/[^/]+\/?$/, permission: "students.view" },
   { method: "POST", path: /^\/quote\/?$/, permission: "students.view" },
+  { method: "POST", path: /^\/(join-request|course-request)\/?$/, permission: "courses.view" },
+  { method: "GET", path: /^\/requests\/?$/, permission: "courses.view" },
   { method: "GET", path: /^\/?$/, permission: "students.view" },
 ]));
 app.use("/api/search", routeGuard("users.view"));

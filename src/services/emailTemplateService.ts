@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "../supabase.js";
 import { escapeHtml, dispatchMultiChannelNotification } from "./notificationService.js";
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
 export interface EmailTemplateRow {
   key: string;
@@ -511,7 +512,7 @@ export async function renderTemplate(
     institute_name: settings.institute_name || "Top Grade Learning",
     institute_address: instituteAddress(),
     institute_timezone: settings.timezone || "America/Chicago",
-    support_email: settings.support_email || "support@topgradelearning.com",
+    support_email: getPrimaryAdminEmail(),
     phone: settings.phone || "",
     current_year: new Date().getFullYear(),
     ...variables

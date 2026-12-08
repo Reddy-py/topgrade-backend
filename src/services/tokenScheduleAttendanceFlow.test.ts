@@ -331,6 +331,7 @@ describe("Synthetic E2E: $1/hr Continuous Token Billing, Registration, Teacher S
     const { req, res } = buildMockReqRes({
       name: "Continuous Robotics Track",
       category: "Robotics",
+      grade_levels: ["All Grades"],
     });
     await createCourseHandler(req, res);
     assert.equal(res.statusCode, 201);
@@ -353,11 +354,29 @@ describe("Synthetic E2E: $1/hr Continuous Token Billing, Registration, Teacher S
     assert.deepEqual(stuCourses.res.body.data[0].mapped_students, []);
   });
 
-  it("2. Blocks slot booking with 0 tokens, allows custom token buy ($1/token), and deducts 1 token (1hr) and 2 tokens (2hr) cleanly", async () => {
+  it("2. Blocks slot booking without accepted course or with 0 tokens, allows token buy & deducts 1 token (1hr) and 2 tokens (2hr) cleanly", async () => {
+    // 0 acceptance -> rejected first
+    await assert.rejects(
+      () => ScheduleSlotService.bookSlot(student1Id, slot1hrId),
+      /accepted by an administrator/i
+    );
+
+    // Seed accepted course registration for student1 -> now token check runs
+    tables.course_enrollment_requests = tables.course_enrollment_requests || [];
+    tables.course_enrollment_requests.push({
+      id: "reg-syn-1",
+      student_id: student1Id,
+      course_id: courseId,
+      course_name: "Continuous Robotics Track",
+      slot_id: null,
+      status: "ACCEPTED",
+      created_at: new Date().toISOString()
+    });
+
     // 0 tokens -> rejected
     await assert.rejects(
       () => ScheduleSlotService.bookSlot(student1Id, slot1hrId),
-      /Insufficient tokens/i
+      /Insufficient tokens|Out of credits/i
     );
 
     // Student buys 3 tokens ($3.00)
@@ -435,6 +454,17 @@ describe("Synthetic E2E: $1/hr Continuous Token Billing, Registration, Teacher S
       status: "PENDING_PAYMENT",
     });
     await fulfillOrder(o2, student2Id);
+    // Pre-mark student2 as ACCEPTED for the course so they can reserve slot1hrId
+    tables.course_enrollment_requests = tables.course_enrollment_requests || [];
+    tables.course_enrollment_requests.push({
+      id: "reg-syn-2",
+      student_id: student2Id,
+      course_id: courseId,
+      course_name: "Continuous Robotics Track",
+      slot_id: null,
+      status: "ACCEPTED",
+      created_at: new Date().toISOString()
+    });
     await ScheduleSlotService.bookSlot(student2Id, slot1hrId);
 
     // Mark Aarav PRESENT and Maya ABSENT in 1-hr slot
@@ -497,7 +527,7 @@ describe("Synthetic E2E: $1/hr Continuous Token Billing, Registration, Teacher S
       "maya.parent@example.org",
     ]);
 
-    // Completed class full roster report goes to BOTH Teacher & Admin emails
+    // Completed class full roster report goes to Teacher (Admin receives daily digest)
     await sendCompletedClassAttendanceReportEmail({
       courseName: "Continuous Robotics Track",
       date: today,
@@ -514,9 +544,8 @@ describe("Synthetic E2E: $1/hr Continuous Token Billing, Registration, Teacher S
 
     const reportLogs = (tables.email_log || []).filter(e => e.kind === "ATTENDANCE_CLASS_REPORT");
     assert.equal(reportLogs.length, 1);
-    assert.equal(reportLogs[0].recipients.length, 2);
+    assert.equal(reportLogs[0].recipients.length, 1);
     assert.equal(reportLogs[0].recipients[0], "elena.teacher@example.org");
-    assert.ok(reportLogs[0].recipients[1].includes("@"), "Admin recipient email must be included");
     assert.match(reportLogs[0].subject, /1\/2 Present/);
     assert.match(reportLogs[0].body_preview, /Aarav Synthetic \(PRESENT\)/);
     assert.match(reportLogs[0].body_preview, /Maya Synthetic \(ABSENT\)/);

@@ -2,12 +2,14 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification, sendClassScheduleEmail } from "../services/notificationService.js";
-import { sendScheduleClassEvent } from "../services/eventEmailService.js";
+import { sendScheduleClassEvent, sendScheduleRegistrationConfirmationEmail } from "../services/eventEmailService.js";
 import { ScheduleDataService, getSlotDurationMinutes } from "../services/scheduleDataService.js";
 import { ScheduleSlotService } from "../services/scheduleSlotService.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
-import { getAccessScope, allowsStudent, allowsTeacher, scopeSchedules } from "../services/accessScope.js";
+import { getAccessScope, allowsStudent, allowsTeacher, scopeSchedules, scopeStudentIds } from "../services/accessScope.js";
 import { listOpenSlots, claimSlot, releaseSlot } from "../services/slotClaimService.js";
+import { getAcceptedCourseIdsForStudent } from "../services/courseRegistrationService.js";
+import { getBalances } from "../services/tokenService.js";
 
 const router = Router();
 
@@ -23,6 +25,52 @@ router.get(["/", "/list"], async (req, res): Promise<any> => {
   try {
     const scope = await getAccessScope((req as AuthenticatedRequest).user!);
     let schedules = scopeSchedules(await ScheduleDataService.listSchedules(), scope);
+
+    // For STUDENT / PARENT roles:
+    // - Always keep slots where the student is already enrolled.
+    // - For unbooked slots, show ONLY slots for ACCEPTED courses that ALSO have free seats (> 0)
+    //   AND where the student's course wallet balance >= slot duration hours.
+    if (!scope.unrestricted && (scope.role === "STUDENT" || scope.role === "PARENT")) {
+      const targetIds = scopeStudentIds(scope);
+      const acceptedByStudent = new Map<string, Set<string>>();
+      const balancesByStudent = new Map<string, Awaited<ReturnType<typeof getBalances>>>();
+
+      await Promise.all(
+        targetIds.map(async (sid: string) => {
+          const [acc, bal] = await Promise.all([
+            getAcceptedCourseIdsForStudent(sid),
+            getBalances(sid).catch(() => [])
+          ]);
+          acceptedByStudent.set(sid, acc);
+          balancesByStudent.set(sid, bal);
+        })
+      );
+
+      schedules = schedules.filter((slot: any) => {
+        if (Array.isArray(slot.students) && slot.students.length > 0) {
+          return true;
+        }
+        const availSeats = Number(slot.available_seats ?? 0);
+        if (availSeats <= 0) return false;
+
+        const requiredTokens = Math.max(1, Math.round(Number(slot.duration_hours || 1)));
+        const courseNameLower = String(slot.course_name || "").trim().toLowerCase();
+
+        return targetIds.some((sid: string) => {
+          const acc = acceptedByStudent.get(sid);
+          if (!acc || !acc.has(slot.course_id)) return false;
+
+          const wallets = balancesByStudent.get(sid) || [];
+          const w = wallets.find(
+            (cw) =>
+              String(cw.courseId) === String(slot.course_id) ||
+              (courseNameLower && String(cw.courseName || "").trim().toLowerCase() === courseNameLower)
+          );
+          const bal = Math.max(0, Number(w?.balance || 0));
+          return bal >= requiredTokens;
+        });
+      });
+    }
 
     // Apply query filters: course, teacher, location, program, day
     const { course, teacher, location, location_id, program, program_type, day } = req.query as Record<string, string>;
@@ -494,6 +542,48 @@ router.post("/book", async (req, res): Promise<any> => {
     }
 
     const result = await ScheduleSlotService.bookSlot(String(student_id), String(slot_id));
+
+    // Email Rule #6: Teacher + Parent(s) + Student + Admin (skip missing cleanly + log)
+    try {
+      const [{ data: stuRow }, { data: slotRow }] = await Promise.all([
+        supabaseAdmin.from("students").select("id, name, email, parent_emails").eq("id", String(student_id)).maybeSingle(),
+        supabaseAdmin.from("schedules").select("*").eq("id", String(slot_id)).maybeSingle()
+      ]);
+
+      let teacherEmail = slotRow?.teacher_email || "";
+      let teacherName = slotRow?.teacher_name || "Assigned Teacher";
+      if (!teacherEmail && slotRow?.teacher_id) {
+        const { data: tchRow } = await supabaseAdmin
+          .from("teachers")
+          .select("name, email")
+          .eq("id", slotRow.teacher_id)
+          .maybeSingle();
+        if (tchRow) {
+          teacherEmail = tchRow.email || "";
+          teacherName = tchRow.name || teacherName;
+        }
+      }
+
+      if (slotRow) {
+        void sendScheduleRegistrationConfirmationEmail({
+          enrollmentId: result.bookingId,
+          studentName: stuRow?.name || "Student",
+          ...(stuRow?.email ? { studentEmail: stuRow.email } : {}),
+          parentEmails: Array.isArray(stuRow?.parent_emails) ? stuRow.parent_emails : [],
+          teacherName,
+          ...(teacherEmail ? { teacherEmail } : {}),
+          courseName: slotRow.course_name || "Class",
+          dayOfWeek: slotRow.day_of_week || "",
+          timeSlot: slotRow.time_slot || `${slotRow.start_time || ""} - ${slotRow.end_time || ""}`,
+          room: slotRow.notes || "Room 101",
+          durationHours: Number(slotRow.duration_hours || 1),
+          remainingBalance: result.balance
+        }).catch(() => undefined);
+      }
+    } catch {
+      // Non-blocking notification
+    }
+
     return res.status(200).json({
       success: true,
       message: `Class slot booked! ${result.tokensDeducted || 1} token(s) deducted; added to instructor's Attendance roster.`,
@@ -539,9 +629,7 @@ router.post("/cancel-booking", async (req, res): Promise<any> => {
     const result = await ScheduleSlotService.cancelBooking(booking_id, user?.id, reason, user.role === "ADMIN");
     return res.status(200).json({
       success: true,
-      message: result.tokensReleased > 0
-        ? `Booking cancelled. ${result.tokensReleased} token(s) refunded back to your course wallet.`
-        : "Booking cancelled within 24 hours. Under institute policy, tokens remain consumed.",
+      message: `Booking cancelled. ${result.tokensReleased} token(s) refunded back to your course wallet.`,
       data: result
     });
   } catch (err: any) {

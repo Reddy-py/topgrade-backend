@@ -2,7 +2,12 @@ import { Router } from "express";
 import { EnrollmentService, type EnrollmentStage } from "../services/enrollmentService.js";
 import { LedgerService } from "../services/ledgerService.js";
 import { supabaseAdmin } from "../supabase.js";
-import { getInstituteSettings } from "../services/instituteSettingsService.js";
+import {
+  createFreeCourseRegistrationRequest,
+  decideCourseRegistrationRequest,
+  listCourseRegistrations
+} from "../services/courseRegistrationService.js";
+import { scopeStudentIds } from "../services/accessScope.js";
 
 const router = Router();
 
@@ -645,148 +650,72 @@ router.all(["/:id/status", "/:id/cancel", "/:id/end"], async (req: any, res: any
 });
 
 // ========================================================
-// COURSE JOIN REQUESTS (Self-enrollment: OFF | REQUEST | AUTO)
+// COURSE REGISTRATION REQUESTS (Two-Stage Flow: Free Pending -> Admin Accept/Reject)
 // ========================================================
 
-// 1. Submit a join request for a course & slot
-router.post("/join-request", async (req, res): Promise<any> => {
+// 1. Submit a free course registration request (replaces legacy slot-level join-request & ignores AUTO mode)
+async function handleCourseRequestSubmit(req: any, res: any): Promise<any> {
   try {
     const authUser = (req as AuthenticatedRequest).user;
     if (!authUser) {
       return res.status(401).json({ success: false, message: "Authentication required." });
     }
 
-    const { course_id, slot_id, notes } = req.body;
-    let student_id = req.body.student_id;
-    let student_name = req.body.student_name;
+    const courseId = String(req.body?.course_id || req.body?.courseId || "").trim();
+    const notes = req.body?.notes ? String(req.body.notes) : undefined;
+    if (!courseId) {
+      return res.status(400).json({ success: false, message: "course_id is required." });
+    }
 
-    const userAny = authUser as any;
+    const scope = await getAccessScope(authUser);
+    const scopedIds = scopeStudentIds(scope);
+    let studentId = String(req.body?.student_id || req.body?.studentId || "").trim();
+
     if (authUser.role === "STUDENT") {
-      student_id = userAny.student_id || authUser.id;
-      student_name = userAny.full_name || userAny.name || authUser.email || "Student";
+      studentId = scopedIds[0] || "";
+    } else if (authUser.role === "PARENT") {
+      if (!studentId) {
+        studentId = scopedIds[0] || "";
+      } else if (!allowsStudent(scope, studentId)) {
+        return res.status(403).json({ success: false, message: "You can only register your own children." });
+      }
     }
 
-    if (!course_id || !slot_id) {
-      return res.status(400).json({ success: false, message: "course_id and slot_id are required." });
-    }
-    if (!student_id) {
+    if (!studentId) {
       return res.status(400).json({ success: false, message: "student_id is required." });
     }
 
-    // 1. Check institute self_enrollment_mode
-    const settings = await getInstituteSettings();
-    const mode = settings.self_enrollment_mode || "REQUEST";
-    if (mode === "OFF") {
-      return res.status(403).json({
-        success: false,
-        message: "Self-enrollment is currently disabled by the institute administrator."
-      });
-    }
+    const forwardedProto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol;
+    const host = req.get("host");
+    const actionBaseUrl = host ? `${forwardedProto}://${host}` : undefined;
 
-    // 2. Fetch the slot
-    const allSlots = await ScheduleDataService.listSchedules();
-    const slot = allSlots.find(s => s.id === slot_id);
-    if (!slot) {
-      return res.status(404).json({ success: false, message: `Schedule slot '${slot_id}' not found.` });
-    }
-
-    // 3. Capacity check
-    const enrolledCount = (slot.students || []).length;
-    if (enrolledCount >= slot.max_capacity) {
-      return res.status(400).json({
-        success: false,
-        message: `Slot is at full capacity (${enrolledCount}/${slot.max_capacity} seats filled).`
-      });
-    }
-
-    // 4. Collision check for student
-    const studentConflict = await ScheduleDataService.checkCollisions({
-      scheduleIdToExclude: slot.id,
-      day_of_week: slot.day_of_week,
-      start_time: slot.start_time,
-      end_time: slot.end_time,
-      teacher_id: "",
-      room: "",
-      student_ids: [student_id]
+    const result = await createFreeCourseRegistrationRequest({
+      studentId,
+      courseId,
+      ...(notes ? { notes } : {}),
+      ...(actionBaseUrl ? { actionBaseUrl } : {}),
+      callerRole: authUser.role
     });
-    if (studentConflict.hasConflict) {
-      return res.status(409).json({
-        success: false,
-        message: `Time conflict: Student already has a class scheduled at this time (${studentConflict.error}).`
-      });
+
+    if (result.request) {
+      inMemoryJoinRequests.set(result.request.id, result.request);
     }
 
-    const nowIso = new Date().toISOString();
-    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-    // AUTO mode: enroll directly
-    if (mode === "AUTO") {
-      await ScheduleDataService.enrollStudentInSchedule({
-        schedule_id: slot.id,
-        student_id,
-        student_name: student_name || "Student"
-      });
-
-      const autoRequest = {
-        id: requestId,
-        student_id,
-        student_name: student_name || "Student",
-        course_id,
-        course_name: slot.course_name,
-        slot_id: slot.id,
-        slot_details: `${slot.day_of_week} ${slot.time_slot} (${slot.room})`,
-        status: "APPROVED",
-        notes: notes || "Auto-enrolled",
-        created_at: nowIso,
-        approved_at: nowIso,
-        decided_by: "AUTO_SYSTEM"
-      };
-      inMemoryJoinRequests.set(requestId, autoRequest);
-
-      try {
-        await supabaseAdmin.from("course_enrollment_requests").insert([autoRequest]);
-      } catch {}
-
-      return res.status(201).json({
-        success: true,
-        message: "Successfully enrolled in course slot!",
-        mode: "AUTO",
-        data: autoRequest
-      });
-    }
-
-    // REQUEST mode: create PENDING request
-    const pendingRequest = {
-      id: requestId,
-      student_id,
-      student_name: student_name || "Student",
-      course_id,
-      course_name: slot.course_name,
-      slot_id: slot.id,
-      slot_details: `${slot.day_of_week} ${slot.time_slot} (${slot.room})`,
-      status: "PENDING",
-      notes: notes || null,
-      created_at: nowIso
-    };
-
-    inMemoryJoinRequests.set(requestId, pendingRequest);
-
-    try {
-      await supabaseAdmin.from("course_enrollment_requests").insert([pendingRequest]);
-    } catch {}
-
-    return res.status(201).json({
-      success: true,
-      message: "Join request submitted successfully and is pending admin approval.",
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
       mode: "REQUEST",
-      data: pendingRequest
+      ...(result.request ? { data: result.request } : {})
     });
   } catch (err: any) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(500).json({ success: false, message: err?.message || "Failed to submit course request." });
   }
-});
+}
 
-// 2. List enrollment join requests
+router.post("/join-request", handleCourseRequestSubmit);
+router.post("/course-request", handleCourseRequestSubmit);
+
+// 2. List course registration requests
 router.get("/requests", async (req, res): Promise<any> => {
   try {
     const authUser = (req as AuthenticatedRequest).user;
@@ -794,25 +723,10 @@ router.get("/requests", async (req, res): Promise<any> => {
       return res.status(401).json({ success: false, message: "Authentication required." });
     }
 
-    let list = Array.from(inMemoryJoinRequests.values());
-    try {
-      const { data, error } = await supabaseAdmin
-        .from("course_enrollment_requests")
-        .select("*")
-        .order("created_at", { ascending: false });
-      if (!error && data) {
-        for (const row of data) {
-          if (!inMemoryJoinRequests.has(row.id)) {
-            list.push(row);
-          }
-        }
-      }
-    } catch {}
-
-    // Filter by student if STUDENT role
-    if (authUser.role === "STUDENT") {
-      const sId = (authUser as any).student_id || authUser.id;
-      list = list.filter(r => r.student_id === sId);
+    let list = await listCourseRegistrations();
+    if (authUser.role === "STUDENT" || authUser.role === "PARENT") {
+      const scope = await getAccessScope(authUser);
+      list = scope.unrestricted ? list : list.filter(r => allowsStudent(scope, r.student_id));
     } else if (authUser.role !== "ADMIN") {
       return res.status(403).json({ success: false, message: "Forbidden." });
     }
@@ -823,7 +737,7 @@ router.get("/requests", async (req, res): Promise<any> => {
   }
 });
 
-// 3. Admin approves a join request
+// 3. Admin approves/accepts a course registration request (unlocks Schedule visibility)
 router.post("/requests/:id/approve", async (req, res): Promise<any> => {
   try {
     const authUser = (req as AuthenticatedRequest).user;
@@ -831,59 +745,28 @@ router.post("/requests/:id/approve", async (req, res): Promise<any> => {
       return res.status(403).json({ success: false, message: "Only administrators can approve course requests." });
     }
 
-    const { id } = req.params;
-    let request = inMemoryJoinRequests.get(id);
-
-    if (!request) {
-      try {
-        const { data } = await supabaseAdmin
-          .from("course_enrollment_requests")
-          .select("*")
-          .eq("id", id)
-          .maybeSingle();
-        if (data) request = data;
-      } catch {}
-    }
-
-    if (!request) {
-      return res.status(404).json({ success: false, message: `Request '${id}' not found.` });
-    }
-
-    if (request.status === "APPROVED") {
-      return res.status(400).json({ success: false, message: "Request is already approved." });
-    }
-
-    // Enroll student in schedule
-    await ScheduleDataService.enrollStudentInSchedule({
-      schedule_id: request.slot_id,
-      student_id: request.student_id,
-      student_name: request.student_name
+    const result = await decideCourseRegistrationRequest({
+      requestId: String(req.params.id),
+      decision: "ACCEPTED",
+      reviewedBy: authUser.email || "admin",
+      ...(req.body?.reason ? { reason: String(req.body.reason) } : {})
     });
 
-    const nowIso = new Date().toISOString();
-    request.status = "APPROVED";
-    request.approved_at = nowIso;
-    request.decided_by = authUser.email;
+    if (result.request) {
+      inMemoryJoinRequests.set(result.request.id, result.request);
+    }
 
-    inMemoryJoinRequests.set(id, request);
-    try {
-      await supabaseAdmin
-        .from("course_enrollment_requests")
-        .update({ status: "APPROVED", approved_at: nowIso, decided_by: authUser.email })
-        .eq("id", id);
-    } catch {}
-
-    return res.status(200).json({
-      success: true,
-      message: "Request approved and student successfully added to class slot.",
-      data: request
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
+      ...(result.request ? { data: result.request } : {})
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// 4. Admin rejects a join request
+// 4. Admin rejects a course registration request (student can re-request)
 router.post("/requests/:id/reject", async (req, res): Promise<any> => {
   try {
     const authUser = (req as AuthenticatedRequest).user;
@@ -891,43 +774,21 @@ router.post("/requests/:id/reject", async (req, res): Promise<any> => {
       return res.status(403).json({ success: false, message: "Only administrators can reject course requests." });
     }
 
-    const { id } = req.params;
-    const { reason } = req.body;
-    let request = inMemoryJoinRequests.get(id);
+    const result = await decideCourseRegistrationRequest({
+      requestId: String(req.params.id),
+      decision: "REJECTED",
+      reviewedBy: authUser.email || "admin",
+      ...(req.body?.reason ? { reason: String(req.body.reason) } : {})
+    });
 
-    if (!request) {
-      try {
-        const { data } = await supabaseAdmin
-          .from("course_enrollment_requests")
-          .select("*")
-          .eq("id", id)
-          .maybeSingle();
-        if (data) request = data;
-      } catch {}
+    if (result.request) {
+      inMemoryJoinRequests.set(result.request.id, result.request);
     }
 
-    if (!request) {
-      return res.status(404).json({ success: false, message: `Request '${id}' not found.` });
-    }
-
-    const nowIso = new Date().toISOString();
-    request.status = "REJECTED";
-    request.rejection_reason = reason || "Not specified";
-    request.rejected_at = nowIso;
-    request.decided_by = authUser.email;
-
-    inMemoryJoinRequests.set(id, request);
-    try {
-      await supabaseAdmin
-        .from("course_enrollment_requests")
-        .update({ status: "REJECTED", rejection_reason: reason || "Not specified", rejected_at: nowIso, decided_by: authUser.email })
-        .eq("id", id);
-    } catch {}
-
-    return res.status(200).json({
-      success: true,
-      message: "Request rejected.",
-      data: request
+    return res.status(result.statusCode).json({
+      success: result.ok,
+      message: result.message,
+      ...(result.request ? { data: result.request } : {})
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
