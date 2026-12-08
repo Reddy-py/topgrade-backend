@@ -18,6 +18,7 @@ export function validateProductionEnvironment(): void {
     { key: "SUPABASE_SERVICE_ROLE_KEY", label: "Supabase Service Role Key" },
     { key: "FRONTEND_URL", label: "Frontend Production URL" },
     { key: "CORS_ORIGIN", label: "CORS Allowed Origins" },
+    { key: "INTERNAL_TICK_SECRET", label: "Internal Cron Tick Secret" },
     ...(isSimulatedEmail
       ? []
       : [

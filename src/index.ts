@@ -444,7 +444,10 @@ app.get("/api/admin/environment-check", authenticateJwt, authorizePermission("se
 // Protected internal tick endpoint for external cron & outbox worker processing
 app.post("/api/internal/tick", async (req, res) => {
   const secret = (req.headers["x-internal-tick-secret"] as string) || (req.headers["authorization"]?.replace(/^Bearer\s+/i, ""));
-  const expected = process.env.INTERNAL_TICK_SECRET || "topgrade-internal-tick-secret";
+  const expected = (process.env.INTERNAL_TICK_SECRET || "").trim();
+  if (!expected) {
+    return res.status(503).json({ success: false, message: "Internal tick endpoint unavailable: INTERNAL_TICK_SECRET is not configured." });
+  }
   if (!secret || secret !== expected) {
     return res.status(401).json({ success: false, message: "Unauthorized internal tick request." });
   }
