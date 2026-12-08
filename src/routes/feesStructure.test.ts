@@ -1,6 +1,12 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+
+process.env.NODE_ENV = "test";
+process.env.SIMULATE_EMAILS = "true";
+process.env.SUPABASE_URL = process.env.SUPABASE_URL || "https://synthetic-test.supabase.co";
+process.env.SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "synthetic-service-role-key";
+
 import { 
   getFeeStructureHandler, 
   getFeeStructureAuditHandler, 
@@ -36,12 +42,122 @@ function createMockReqRes(body: any, params: any = {}, user: any = { role: "ADMI
 }
 
 describe("TASK 17 - PART E: Fee Structure Management & Auditing", () => {
-  const createdCourseIds: string[] = [];
   let testCourse: any;
   const testStudentId = crypto.randomUUID();
+  let origFrom: any;
+  let origRpc: any;
+
+  const tables: Record<string, any[]> = {
+    courses: [],
+    course_packages: [],
+    fee_structure_audit: [],
+    students: [
+      {
+        id: testStudentId,
+        name: "PartE Test Student",
+        email: "part_e_student@example.org",
+        parent_emails: ["part_e_parent@example.org"],
+        student_id_code: "TGST-E-9001",
+        status: "ACTIVE"
+      }
+    ],
+    token_wallets: [],
+    token_ledger: [],
+    token_orders: [],
+    email_log: [],
+    domain_events: [],
+    institute_settings: [{ id: "default", institute_name: "TopGrade Test" }]
+  };
+
+  function makeBuilder(table: string) {
+    const state: any = { filters: [] as Array<(r: any) => boolean>, op: "select", payload: null, singleMode: false, maybeMode: false };
+    const run = () => {
+      const list = tables[table] || [];
+      if (state.op === "select") {
+        const rows = list.filter(r => state.filters.every((fn: any) => fn(r)));
+        if (state.singleMode || state.maybeMode) return { data: rows[0] || null, error: null };
+        return { data: rows, error: null, count: rows.length };
+      }
+      if (state.op === "insert") {
+        const items = Array.isArray(state.payload) ? state.payload : [state.payload];
+        const inserted = items.map((item: any) => {
+          const row = { id: item.id || crypto.randomUUID(), created_at: new Date().toISOString(), ...item };
+          list.push(row);
+          return row;
+        });
+        return state.singleMode || state.maybeMode ? { data: inserted[0], error: null } : { data: inserted, error: null };
+      }
+      if (state.op === "upsert") {
+        const items = Array.isArray(state.payload) ? state.payload : [state.payload];
+        const upserted = items.map((item: any) => {
+          const idx = list.findIndex(r =>
+            table === "token_wallets" ? r.student_id === item.student_id && r.course_id === item.course_id : r.id === item.id
+          );
+          if (idx >= 0) { list[idx] = { ...list[idx], ...item }; return list[idx]; }
+          const row = { id: item.id || crypto.randomUUID(), ...item };
+          list.push(row);
+          return row;
+        });
+        return { data: upserted[0], error: null };
+      }
+      if (state.op === "update") {
+        const matched = list.filter(r => state.filters.every((fn: any) => fn(r)));
+        for (const r of matched) Object.assign(r, state.payload);
+        return state.singleMode || state.maybeMode ? { data: matched[0] || null, error: null } : { data: matched, error: null };
+      }
+      if (state.op === "delete") {
+        tables[table] = list.filter(r => !state.filters.every((fn: any) => fn(r)));
+        return { data: [], error: null };
+      }
+      return { data: null, error: null };
+    };
+    const builder: any = {
+      select() { if (state.op !== "insert" && state.op !== "update" && state.op !== "upsert") state.op = "select"; return builder; },
+      insert(p: any) { state.op = "insert"; state.payload = p; return builder; },
+      upsert(p: any) { state.op = "upsert"; state.payload = p; return builder; },
+      update(p: any) { state.op = "update"; state.payload = p; return builder; },
+      delete() { state.op = "delete"; return builder; },
+      eq(c: string, v: any) { state.filters.push((r: any) => String(r[c] ?? "") === String(v ?? "")); return builder; },
+      neq(c: string, v: any) { state.filters.push((r: any) => String(r[c] ?? "") !== String(v ?? "")); return builder; },
+      ilike(c: string, v: any) { const cl = String(v || "").replace(/%/g, "").toLowerCase(); state.filters.push((r: any) => String(r[c] || "").toLowerCase().includes(cl)); return builder; },
+      in(c: string, vs: any[]) { const set = new Set((vs || []).map(String)); state.filters.push((r: any) => set.has(String(r[c]))); return builder; },
+      or() { return builder; },
+      order() { return builder; },
+      limit() { return builder; },
+      single() { state.singleMode = true; return Promise.resolve(run()); },
+      maybeSingle() { state.maybeMode = true; return Promise.resolve(run()); },
+      then(res: any, rej: any) { return Promise.resolve(run()).then(res, rej); }
+    };
+    return builder;
+  }
 
   before(async () => {
-    // 1. Create a test course with known initial fee structure
+    origFrom = supabaseAdmin.from.bind(supabaseAdmin);
+    origRpc = supabaseAdmin.rpc.bind(supabaseAdmin);
+
+    (supabaseAdmin as any).from = (table: string) => {
+      if (table === "student_course_balance") {
+        const agg = new Map<string, any>();
+        for (const l of tables.token_ledger || []) {
+          const k = `${l.student_id}:${l.course_id}`;
+          if (!agg.has(k)) agg.set(k, { student_id: l.student_id, course_id: l.course_id, available_tokens: 0 });
+          agg.get(k).available_tokens += Number(l.hours ?? l.delta ?? 0);
+        }
+        const rows = Array.from(agg.values());
+        return {
+          select() { return this; },
+          eq(c: string, v: any) { return Promise.resolve({ data: rows.filter((r: any) => r[c] === v), error: null }); },
+          in(c: string, vs: any[]) { return Promise.resolve({ data: rows.filter((r: any) => vs.includes(r[c])), error: null }); }
+        };
+      }
+      if (!tables[table]) tables[table] = [];
+      return makeBuilder(table);
+    };
+    (supabaseAdmin as any).rpc = async (fn: string) => {
+      if (fn === "token_apply") return { data: null, error: { message: "use TS fallback" } };
+      return { data: null, error: null };
+    };
+
     const { req, res } = createMockReqRes({
       name: `PartE Fees Course ${Date.now()}`,
       category: "Robotics",
@@ -50,33 +166,17 @@ describe("TASK 17 - PART E: Fee Structure Management & Auditing", () => {
       hourly_rate: 55,
       package_hours: 20,
       package_price: 950,
-      duration_months: 3,
-      scheduleSlots: [
-        { day_of_week: "Monday", start_time: "09:00 AM", end_time: "10:00 AM", room: `Room-Fee-${Date.now()}` }
-      ]
+      duration_months: 3
     });
 
     await createCourseHandler(req, res);
     assert.equal(res.statusCode, 201, `Failed to create course for testing: ${JSON.stringify(res.body)}`);
     testCourse = res.body.data;
-    createdCourseIds.push(testCourse.id);
-
-    // 2. Seed a test student
-    await supabaseAdmin.from("students").insert({
-      id: testStudentId,
-      name: "PartE Test Student",
-      email: `part_e_student_${Date.now()}@test.edu`,
-      student_id_code: `STD-E-${Math.floor(1000 + Math.random() * 9000)}`
-    });
   });
 
-  after(async () => {
-    for (const cid of createdCourseIds) {
-      await supabaseAdmin.from("courses").delete().eq("id", cid);
-      await supabaseAdmin.from("fee_structure_audit").delete().eq("course_id", cid);
-    }
-    await supabaseAdmin.from("students").delete().eq("id", testStudentId);
-    await supabaseAdmin.from("token_wallets").delete().eq("student_id", testStudentId);
+  after(() => {
+    (supabaseAdmin as any).from = origFrom;
+    (supabaseAdmin as any).rpc = origRpc;
   });
 
   test("Test 1: Admin can fetch fee structure for courses via getFeeStructureHandler", async () => {

@@ -197,7 +197,7 @@ router.get("/suggest-free-slots", async (req: Request, res: Response): Promise<a
 });
 
 // 3. Create schedule slot with collision detection & student email notification
-const createScheduleSlotHandler = async (req: Request, res: Response): Promise<any> => {
+export const createScheduleSlotHandler = async (req: Request, res: Response): Promise<any> => {
   try {
     const {
       course_id,
