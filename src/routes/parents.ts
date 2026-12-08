@@ -1,8 +1,10 @@
-import express from "express";
+import express, { type Response } from "express";
 import { supabaseAdmin } from "../supabase.js";
-import { requireRoles, type AuthenticatedRequest } from "../middleware/auth.js";
+import { authenticateJwt, requireRoles, type AuthenticatedRequest } from "../middleware/auth.js";
 import { generateSequentialCode } from "../utils/idGenerator.js";
 import { recordDomainEvent } from "../services/domainEventService.js";
+import { getAccessScope, slotBelongsToTeacher } from "../services/accessScope.js";
+import { ScheduleDataService } from "../services/scheduleDataService.js";
 import {
   ensureLogin,
   fallbackLoginEmailForCode,
@@ -52,10 +54,41 @@ async function ensureParentAuthAccount(params: {
 
 /**
  * GET /api/parents
- * List all parents (with sequential TGP001 IDs and linked students)
+ * List parents with strict role & schedule ownership filtering:
+ * - ADMIN: all parents
+ * - TEACHER: only parents of students in their own assigned schedules
+ * - PARENT / STUDENT: 403 Forbidden
  */
-router.get("/", async (_req, res): Promise<any> => {
+export const getParentsHandler = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
+    const user = req.user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: "Unauthorized: sign in to continue." });
+    }
+    if (user.role !== "ADMIN" && user.role !== "TEACHER") {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: parents and students cannot access the parents directory.",
+      });
+    }
+
+    let allowedScheduleStudentKeys: Set<string> | null = null;
+    if (user.role === "TEACHER") {
+      const scope = await getAccessScope(user);
+      const slots = (await ScheduleDataService.listSchedules()) as any[];
+      const keySet = new Set<string>();
+      for (const slot of slots) {
+        if (!slotBelongsToTeacher(slot, scope)) continue;
+        for (const st of slot.students || []) {
+          for (const k of [st.student_id, st.student_code, st.id, st.studentCode]) {
+            const normalized = String(k ?? "").trim().toLowerCase();
+            if (normalized) keySet.add(normalized);
+          }
+        }
+      }
+      allowedScheduleStudentKeys = keySet;
+    }
+
     const [{ data: parentRows, error: pErr }, { data: studentRows }] = await Promise.all([
       supabaseAdmin.from("parents").select("*").order("parent_id_code", { ascending: true }),
       supabaseAdmin.from("students").select("id, name, student_id_code, email, parent_emails, father_name, mother_name, guardian, father_phone, phone, status")
@@ -68,50 +101,62 @@ router.get("/", async (_req, res): Promise<any> => {
     const parents = (parentRows || []) as any[];
     const students = (studentRows || []) as any[];
 
-    const enriched = parents.map((p) => {
-      const pEmail = normEmail(p.email);
-      const pName = String(p.name || "").trim().toLowerCase();
-      const linkedStudents = students.filter((s) => {
-        const sParentEmails = Array.isArray(s.parent_emails) ? s.parent_emails.map(normEmail) : [];
-        if (pEmail && !pEmail.endsWith("@login.topgrade.local") && sParentEmails.includes(pEmail)) {
-          return true;
-        }
-        if (pName && (
-          String(s.father_name || "").trim().toLowerCase() === pName ||
-          String(s.mother_name || "").trim().toLowerCase() === pName ||
-          String(s.guardian || "").trim().toLowerCase() === pName
-        )) {
-          return true;
-        }
-        return false;
-      });
+    const enriched = parents
+      .map((p) => {
+        const pEmail = normEmail(p.email);
+        const pName = String(p.name || "").trim().toLowerCase();
+        const linkedStudents = students.filter((s) => {
+          const sParentEmails = Array.isArray(s.parent_emails) ? s.parent_emails.map(normEmail) : [];
+          let matchesParent = false;
+          if (pEmail && !pEmail.endsWith("@login.topgrade.local") && sParentEmails.includes(pEmail)) {
+            matchesParent = true;
+          } else if (
+            pName &&
+            (String(s.father_name || "").trim().toLowerCase() === pName ||
+              String(s.mother_name || "").trim().toLowerCase() === pName ||
+              String(s.guardian || "").trim().toLowerCase() === pName)
+          ) {
+            matchesParent = true;
+          }
+          if (!matchesParent) return false;
 
-      const isSyntheticEmail = !pEmail || pEmail.endsWith("@login.topgrade.local");
-      const code = p.parent_id_code || `TGP-${String(p.id).slice(0, 4).toUpperCase()}`;
+          if (allowedScheduleStudentKeys !== null) {
+            const sId = String(s.id ?? "").trim().toLowerCase();
+            const sCode = String(s.student_id_code ?? "").trim().toLowerCase();
+            return (sId && allowedScheduleStudentKeys.has(sId)) || (sCode && allowedScheduleStudentKeys.has(sCode));
+          }
+          return true;
+        });
 
-      return {
-        id: p.id,
-        parent_id_code: code,
-        profile_id: p.profile_id || null,
-        name: p.name || "Parent / Guardian",
-        email: isSyntheticEmail ? "" : p.email,
-        login_username: isSyntheticEmail ? code : p.email,
-        phone: p.phone || "",
-        created_at: p.created_at,
-        linked_students: linkedStudents.map((s) => ({
-          id: s.id,
-          name: s.name,
-          student_code: s.student_id_code,
-          status: s.status
-        }))
-      };
-    });
+        const isSyntheticEmail = !pEmail || pEmail.endsWith("@login.topgrade.local");
+        const code = p.parent_id_code || `TGP-${String(p.id).slice(0, 4).toUpperCase()}`;
+
+        return {
+          id: p.id,
+          parent_id_code: code,
+          profile_id: p.profile_id || null,
+          name: p.name || "Parent / Guardian",
+          email: isSyntheticEmail ? "" : p.email,
+          login_username: isSyntheticEmail ? code : p.email,
+          phone: p.phone || "",
+          created_at: p.created_at,
+          linked_students: linkedStudents.map((s) => ({
+            id: s.id,
+            name: s.name,
+            student_code: s.student_id_code,
+            status: s.status
+          }))
+        };
+      })
+      .filter((p) => allowedScheduleStudentKeys === null || p.linked_students.length > 0);
 
     return res.json({ success: true, count: enriched.length, data: enriched });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err?.message || "Failed to load parents." });
   }
-});
+};
+
+router.get("/", authenticateJwt, requireRoles("ADMIN", "TEACHER"), getParentsHandler);
 
 /**
  * POST /api/parents

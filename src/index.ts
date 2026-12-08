@@ -390,7 +390,9 @@ app.use("/api/monthly-notes", routeGuard("attendance.create"), monthlyNotesRoute
 app.use("/api/engagement", engagementRouter);
 app.use("/api/upsell", upsellRouter);
 app.use("/api/performance", performanceRouter);
-app.use("/api/parents", routeGuard("students.view"), parentsRouter);
+app.use("/api/parents", routeGuard("parents", [
+  { method: "GET", path: /^\/?$/, permission: "attendance.create" },
+]), parentsRouter);
 app.use("/api/fee-dues", routeGuard("payments.create", [
   { method: "GET", path: /^\/?$/, permission: "fees.view" },
   { method: "POST", path: /^\/[^/]+\/claim-zelle\/?$/, permission: "fees.pay" },
