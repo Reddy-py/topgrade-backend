@@ -209,7 +209,7 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
       emailTarget = parseEnv("ADMIN_EMAIL", "tglbiz101@gmail.com")!;
     }
 
-    const phoneTarget = recipient.phone || "+1 555 019 9999";
+    const phoneTarget = recipient.phone || "";
     const recipientName = recipient.name || recipient.role;
 
     // Real Gmail Send if Transporter configured
@@ -289,7 +289,7 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
     // SMS Dispatch Log
     if (recipient.role === "PARENT" || recipient.role === "STUDENT" || recipient.phone) {
       const smsContent = payload.smsMessage || payload.message;
-      const smsLog = `📱 [SMS SENT] Event: ${payload.eventType} | To: ${recipient.role} (${phoneTarget}) | Message: "${smsContent.substring(0, 120)}..."`;
+      const smsLog = `📱 [SMS SENT] Event: ${payload.eventType} | To: ${recipient.role} (${phoneTarget || "N/A"}) | Message: "${smsContent.substring(0, 120)}..."`;
       console.log(smsLog);
       dispatchedLogs.push(smsLog);
     }

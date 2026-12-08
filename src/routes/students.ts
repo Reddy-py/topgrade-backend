@@ -319,13 +319,26 @@ export const updateStudentHandler = async (req: AuthenticatedRequest, res: expre
  * Fetch registered parent profiles
  */
 router.get("/parents/list", authenticateJwt, authorizePermission("parents.view"), async (_req: AuthenticatedRequest, res: express.Response) => {
-  res.status(200).json({
-    success: true,
-    data: [
-      { id: "prt-1", email: "venkat.reddy@gmail.com", full_name: "Venkat Reddy", phone: "+1 (555) 019-2834", role: "PARENT" },
-      { id: "prt-2", email: "rajesh.sharma@corp.com", full_name: "Rajesh Sharma", phone: "+1 (555) 019-2835", role: "PARENT" }
-    ]
-  });
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("parents")
+      .select("id, parent_id_code, name, email, phone")
+      .order("parent_id_code", { ascending: true });
+    if (error) {
+      return res.status(500).json({ success: false, message: error.message });
+    }
+    const parents = (data || []).map((p: any) => ({
+      id: p.id,
+      parent_id_code: p.parent_id_code,
+      email: p.email && !String(p.email).endsWith("@login.topgrade.local") ? p.email : "",
+      full_name: p.name || "Parent / Guardian",
+      phone: p.phone || "",
+      role: "PARENT"
+    }));
+    return res.status(200).json({ success: true, data: parents });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || "Failed to fetch parent profiles." });
+  }
 });
 
 router.get("/:id", async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
