@@ -9,9 +9,25 @@ import { supabaseAdmin } from "../supabase.js";
  */
 export function validateProductionEnvironment(): void {
   const isProd = process.env.NODE_ENV === "production";
-  if (!isProd) return;
-
+  const isTest = process.env.NODE_ENV === "test";
   const isSimulatedEmail = process.env.SIMULATE_EMAILS === "true";
+
+  if (!isTest && isSimulatedEmail) {
+    console.warn("\n=======================================================");
+    console.warn("⚠️  WARNING: SIMULATE_EMAILS=true — NO REAL EMAILS ARE BEING SENT.");
+    console.warn("⚠️  All outgoing emails are dry-run only. Set SIMULATE_EMAILS=false for live delivery.");
+    console.warn("=======================================================\n");
+  }
+
+  if (!isProd) {
+    if (!isTest) {
+      console.warn("\n=======================================================");
+      console.warn(`⚠️  WARNING: Backend started in non-production mode (NODE_ENV="${process.env.NODE_ENV || "undefined"}").`);
+      console.warn("⚠️  Set NODE_ENV=production in live deployments so fail-closed startup checks run.");
+      console.warn("=======================================================\n");
+    }
+    return;
+  }
 
   const required = [
     { key: "SUPABASE_URL", label: "Supabase Project URL" },
