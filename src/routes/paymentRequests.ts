@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from "express";
-import { authenticateJwt } from "../middleware/auth.js";
+import { authenticateJwt, requireRoles } from "../middleware/auth.js";
 import { routeGuard } from "../middleware/guard.js";
+import { rateLimit } from "../middleware/rateLimit.js";
 import {
   createPaymentRequestService,
   getPaymentRequestsService,
@@ -326,11 +327,13 @@ router.post("/automations/kill-switch", authenticateJwt, routeGuard("fees.view")
   }
 });
 
+const TRIAL_BOOK_LIMIT = rateLimit(20, 60_000);
+
 /**
  * POST /api/payment-requests/trials/book
- * Public or parent booking for a free trial class.
+ * Authenticated & rate-limited booking for a free trial class.
  */
-router.post("/trials/book", async (req: Request, res: Response): Promise<any> => {
+router.post("/trials/book", TRIAL_BOOK_LIMIT, authenticateJwt, requireRoles("ADMIN", "PARENT", "STUDENT"), async (req: Request, res: Response): Promise<any> => {
   try {
     const { scheduleId, courseId, studentName, parentName, parentEmail, parentPhone, bookingDate, notes } = req.body;
     if (!scheduleId || !courseId || !studentName || !parentName || !parentEmail || !bookingDate) {

@@ -142,6 +142,7 @@ app.post("/api/admissions/inquiry", PUBLIC_FORM_LIMIT);
 app.post("/api/admissions/register", PUBLIC_FORM_LIMIT);
 app.post("/api/payments/bank-webhook", WEBHOOK_LIMIT);
 app.post("/api/payments/stripe-webhook", WEBHOOK_LIMIT);
+app.post("/api/payment-requests/trials/book", PUBLIC_FORM_LIMIT);
 app.use("/api/unsubscribe", PUBLIC_FORM_LIMIT, unsubscribeRouter);
 
 app.use("/api/students", routeGuard("students", [
@@ -213,7 +214,10 @@ app.use("/api/locations", routeGuard("classes", [
   { method: "GET", path: /^\/[^/]+\/?$/, permission: "dashboard.view" },
 ]));
 app.use("/api/locations", locationsRouter);
-app.use("/api/course-packages", coursePackagesRouter);
+app.use("/api/course-packages", routeGuard("courses", [
+  { method: "GET", path: /^\/?$/, permission: "courses.view" },
+  { method: "GET", path: /^\/course\/[^/]+\/?$/, permission: "courses.view" },
+]), coursePackagesRouter);
 app.use("/api/tokens", routeGuard("payments.create", [
   { method: "GET", path: /^\/student\/[^/]+\/(balance|ledger)\/?$/, permission: "fees.view" },
   { method: "POST", path: /^\/purchase\/?$/, permission: "fees.pay" },
@@ -387,8 +391,11 @@ app.use("/api/engagement", engagementRouter);
 app.use("/api/upsell", upsellRouter);
 app.use("/api/performance", performanceRouter);
 app.use("/api/parents", routeGuard("students.view"), parentsRouter);
-app.use("/api/fee-dues", feeDuesRouter);
-app.use("/api/payment-requests", paymentRequestsRouter);
+app.use("/api/fee-dues", routeGuard("payments.create", [
+  { method: "GET", path: /^\/?$/, permission: "fees.view" },
+  { method: "POST", path: /^\/[^/]+\/claim-zelle\/?$/, permission: "fees.pay" },
+]), feeDuesRouter);
+app.use("/api/payment-requests", authenticateJwt, paymentRequestsRouter);
 app.get("/api/crm-info", routeGuard("dashboard.view"), async (_req, res) => {
   const [
     { count: totalStudents },

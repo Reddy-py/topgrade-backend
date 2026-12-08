@@ -9,15 +9,17 @@ import {
   reconcileBankCsvService,
   type PaymentMethod
 } from "../services/feeDueService.js";
-import { type AuthenticatedRequest } from "../middleware/auth.js";
+import { authenticateJwt, type AuthenticatedRequest } from "../middleware/auth.js";
+import { authorizePermission } from "../middleware/authorize.js";
+import { getAccessScope, allowsStudent } from "../services/accessScope.js";
 
 const router = express.Router();
 
 /**
  * GET /api/fee-dues
- * List dues with filters
+ * List dues with filters (scoped by role/family ownership)
  */
-router.get("/", async (req: express.Request, res: express.Response): Promise<any> => {
+router.get("/", authenticateJwt, authorizePermission("fees.view"), async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
   try {
     const {
       status,
@@ -30,6 +32,14 @@ router.get("/", async (req: express.Request, res: express.Response): Promise<any
       noReminderYet,
     } = req.query;
 
+    const scope = req.user ? await getAccessScope(req.user) : null;
+    if (scope && !scope.unrestricted && studentId && !allowsStudent(scope, String(studentId))) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: you can only view fee dues for your own linked students.",
+      });
+    }
+
     const dues = await listFeeDuesService({
       status: (status as string) || undefined,
       studentId: (studentId as string) || undefined,
@@ -41,7 +51,12 @@ router.get("/", async (req: express.Request, res: express.Response): Promise<any
       noReminderYet: noReminderYet === "true",
     });
 
-    return res.status(200).json({ success: true, count: dues.length, data: dues });
+    const visibleDues =
+      scope && !scope.unrestricted
+        ? dues.filter((d) => allowsStudent(scope, d.studentId, d.studentCode))
+        : dues;
+
+    return res.status(200).json({ success: true, count: visibleDues.length, data: visibleDues });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -49,9 +64,9 @@ router.get("/", async (req: express.Request, res: express.Response): Promise<any
 
 /**
  * POST /api/fee-dues
- * Create a new fee due
+ * Create a new fee due (Admin only)
  */
-router.post("/", async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
+router.post("/", authenticateJwt, authorizePermission("payments.create"), async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
   try {
     const {
       studentId,
@@ -93,7 +108,7 @@ router.post("/", async (req: AuthenticatedRequest, res: express.Response): Promi
  * POST /api/fee-dues/:id/pay
  * Mark a due as paid with method -> Credits hours to lesson wallet!
  */
-router.post("/:id/pay", async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
+router.post("/:id/pay", authenticateJwt, authorizePermission("payments.create"), async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
   try {
     const feeDueId = (req.params.id as string) || "";
     const { paymentMethod, bankReference, receiptNo, notes } = req.body || {};
@@ -128,7 +143,7 @@ router.post("/:id/pay", async (req: AuthenticatedRequest, res: express.Response)
  * POST /api/fee-dues/:id/unpay
  * Reverse payment with mandatory reason -> Reverses hours from lesson wallet!
  */
-router.post("/:id/unpay", async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
+router.post("/:id/unpay", authenticateJwt, authorizePermission("payments.create"), async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
   try {
     const feeDueId = (req.params.id as string) || "";
     const { reason } = req.body || {};
@@ -160,15 +175,36 @@ router.post("/:id/unpay", async (req: AuthenticatedRequest, res: express.Respons
  * POST /api/fee-dues/:id/claim-zelle
  * Parent reports Zelle payment submitted
  */
-router.post("/:id/claim-zelle", async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
+router.post("/:id/claim-zelle", authenticateJwt, authorizePermission("fees.pay"), async (req: AuthenticatedRequest, res: express.Response): Promise<any> => {
   try {
     const feeDueId = (req.params.id as string) || "";
     const { studentId, parentEmail, amount, zelleMemo, notes } = req.body || {};
 
+    const allDues = await listFeeDuesService({});
+    const targetDue = allDues.find((d) => d.id === feeDueId || d.invoiceRef === feeDueId);
+    if (!targetDue) {
+      return res.status(404).json({ success: false, message: `Fee due '${feeDueId}' not found.` });
+    }
+
+    if (req.user) {
+      const scope = await getAccessScope(req.user);
+      if (!scope.unrestricted) {
+        const ownsDue = allowsStudent(scope, targetDue.studentId, targetDue.studentCode);
+        const ownsBodyStudent = !studentId || allowsStudent(scope, studentId);
+        if (!ownsDue || !ownsBodyStudent) {
+          return res.status(403).json({
+            success: false,
+            message: "Forbidden: you can only submit Zelle claims for your own linked students.",
+          });
+        }
+      }
+    }
+
+    const resolvedEmail = String(req.user?.email || parentEmail || targetDue.parentEmail || "").trim();
     const claim = await recordParentZelleClaimService({
       feeDueId,
-      studentId: studentId || (req.user?.id || "parent"),
-      parentEmail: parentEmail || (req.user?.email || "parent@topgrade.org"),
+      studentId: studentId || targetDue.studentId,
+      parentEmail: resolvedEmail,
       amount: amount ? parseFloat(amount) : 0,
       zelleMemo: zelleMemo || undefined,
       notes: notes || undefined,
@@ -186,9 +222,9 @@ router.post("/:id/claim-zelle", async (req: AuthenticatedRequest, res: express.R
 
 /**
  * POST /api/fee-dues/trigger-reminders
- * Scan and send Day -14 and Day -7 fee reminders
+ * Scan and send Day -14 and Day -7 fee reminders (Admin only)
  */
-router.post("/trigger-reminders", async (req: express.Request, res: express.Response): Promise<any> => {
+router.post("/trigger-reminders", authenticateJwt, authorizePermission("payments.create"), async (req: express.Request, res: express.Response): Promise<any> => {
   try {
     const { forceRun, referenceDateStr } = req.body || {};
     const result = await runAutomaticFeeReminderScanService({ forceRun: !!forceRun, referenceDateStr });
@@ -202,7 +238,7 @@ router.post("/trigger-reminders", async (req: express.Request, res: express.Resp
  * POST /api/fee-dues/reconcile-csv
  * Bank statement reconciliation
  */
-router.post("/reconcile-csv", async (req: express.Request, res: express.Response): Promise<any> => {
+router.post("/reconcile-csv", authenticateJwt, authorizePermission("payments.create"), async (req: express.Request, res: express.Response): Promise<any> => {
   try {
     const { csvContent } = req.body || {};
     if (!csvContent) {

@@ -1,5 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import { supabaseAdmin } from "../supabase.js";
+import { authenticateJwt } from "../middleware/auth.js";
+import { authorizePermission } from "../middleware/authorize.js";
 
 const router = Router();
 
@@ -7,7 +9,7 @@ const router = Router();
  * GET /api/course-packages
  * Lists all course packages with course details joined
  */
-router.get("/", async (_req: Request, res: Response) => {
+router.get("/", authenticateJwt, authorizePermission("courses.view"), async (_req: Request, res: Response) => {
   try {
     const { data, error } = await supabaseAdmin
       .from("course_packages")
@@ -42,7 +44,7 @@ router.get("/", async (_req: Request, res: Response) => {
  * GET /api/course-packages/course/:courseId
  * Lists packages specifically for a single course
  */
-router.get("/course/:courseId", async (req: Request, res: Response) => {
+router.get("/course/:courseId", authenticateJwt, authorizePermission("courses.view"), async (req: Request, res: Response) => {
   const { courseId } = req.params;
   try {
     const { data, error } = await supabaseAdmin
@@ -65,7 +67,7 @@ router.get("/course/:courseId", async (req: Request, res: Response) => {
  * POST /api/course-packages
  * Admin adds a new package for a course
  */
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", authenticateJwt, authorizePermission("courses.create"), async (req: Request, res: Response) => {
   try {
     const { course_id, name, hours, validity_days, price } = req.body || {};
 
@@ -113,7 +115,7 @@ router.post("/", async (req: Request, res: Response) => {
  * PUT /api/course-packages/:id
  * Updates an existing package
  */
-router.put("/:id", async (req: Request, res: Response) => {
+router.put("/:id", authenticateJwt, authorizePermission("courses.edit"), async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
     const { name, hours, validity_days, price } = req.body || {};
@@ -167,7 +169,7 @@ router.put("/:id", async (req: Request, res: Response) => {
  * DELETE /api/course-packages/:id
  * Deletes a package
  */
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticateJwt, authorizePermission("courses.delete"), async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
     const { error } = await supabaseAdmin
