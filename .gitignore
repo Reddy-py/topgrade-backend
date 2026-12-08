@@ -3,3 +3,9 @@ dist/
 .env
 data/
 *.log
+
+# Credential exports and archive dumps (never commit)
+*CREDENTIALS*
+*credentials*
+*credentials.csv
+*.zip
