@@ -8,6 +8,7 @@ import { resolveStudentElseParent, getAllParentEmails } from "./eventEmailServic
 import { normEmail } from "./studentAccounts.js";
 import { getInMemoryMonthlyNote } from "../routes/monthlyNotes.js";
 import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { ScheduleSlotService } from "./scheduleSlotService.js";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -45,6 +46,8 @@ export class TimedEmailScheduler {
   }
 
   public static async runAllTimedJobs(force = false): Promise<{
+    sessionsBilled: number;
+    sessionsPaused: number;
     reminders24h: number;
     teacherAgendas: number;
     lowHoursAlerts: number;
@@ -55,13 +58,19 @@ export class TimedEmailScheduler {
     retriesProcessed: number;
   }> {
     if (this.isRunningScan && !force) {
-      return { reminders24h: 0, teacherAgendas: 0, lowHoursAlerts: 0, packageNotices: 0, birthdays: 0, monthlyReports: 0, adminDigest: false, retriesProcessed: 0 };
+      return { sessionsBilled: 0, sessionsPaused: 0, reminders24h: 0, teacherAgendas: 0, lowHoursAlerts: 0, packageNotices: 0, birthdays: 0, monthlyReports: 0, adminDigest: false, retriesProcessed: 0 };
     }
     this.isRunningScan = true;
 
     try {
       const now = instituteNow();
       const today = instituteToday();
+
+      // 0. Per-session recurring weekly billing (~24h ahead of upcoming sessions; PAUSED_NO_HOURS on low balance)
+      const sessionBillResult = await ScheduleSlotService.billUpcomingSessions({ nowUtc: new Date() }).catch(() => ({
+        billedCount: 0,
+        pausedCount: 0
+      }));
 
       // 1. Process failed email auto-retries (up to 3 times over 24h)
       const retryResult = await processEmailRetries().catch(() => ({ retried: 0, recovered: 0, stillFailed: 0 }));
@@ -88,6 +97,8 @@ export class TimedEmailScheduler {
       const adminDigest = await this.processAdminDailyDigest(today, now.hour, force);
 
       return {
+        sessionsBilled: sessionBillResult.billedCount,
+        sessionsPaused: sessionBillResult.pausedCount,
         reminders24h,
         teacherAgendas,
         lowHoursAlerts,

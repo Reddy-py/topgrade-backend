@@ -701,10 +701,14 @@ async function handleCourseRequestSubmit(req: any, res: any): Promise<any> {
       inMemoryJoinRequests.set(result.request.id, result.request);
     }
 
+    if (result.retryAfterSeconds) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    }
     return res.status(result.statusCode).json({
       success: result.ok,
       message: result.message,
       mode: "REQUEST",
+      ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
       ...(result.request ? { data: result.request } : {})
     });
   } catch (err: any) {

@@ -128,6 +128,29 @@ export async function applyTokens(p: {
   }
 
   // Resilient Fallback: works seamlessly even if token_wallets table or token_apply RPC is missing
+  // Enforce repeat-safety on (reason, ref) even in fallback/mock mode
+  if (p.ref) {
+    try {
+      const { data: existingRef } = await supabaseAdmin
+        .from("token_ledger")
+        .select("id")
+        .eq("reason", p.reason)
+        .eq("ref", p.ref)
+        .maybeSingle();
+      if (existingRef) {
+        const { data: wCur } = await supabaseAdmin
+          .from("token_wallets")
+          .select("balance")
+          .eq("student_id", p.studentId)
+          .eq("course_id", p.courseId)
+          .maybeSingle();
+        return { applied: false, balance: Math.max(0, Number(wCur?.balance ?? 0)) };
+      }
+    } catch {
+      // Ignore if ref/reason columns are unavailable on legacy table
+    }
+  }
+
   let newBalance = 0;
 
   // 1. Try to record into token_ledger (supporting both unified and legacy schemas)

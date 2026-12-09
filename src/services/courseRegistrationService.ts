@@ -30,6 +30,16 @@ export interface CourseRegistrationRecord {
 
 export const inMemoryCourseRegistrations: CourseRegistrationRecord[] = [];
 
+/**
+ * Safety floor policy (adjustable later): after a course registration request is declined,
+ * enforce a per-student-per-course cooldown before re-requesting the same course.
+ */
+export const COURSE_REJECTION_COOLDOWN_HOURS = Math.max(
+  1,
+  Number(process.env.COURSE_REJECTION_COOLDOWN_HOURS || 24)
+);
+export const COURSE_REJECTION_COOLDOWN_MS = COURSE_REJECTION_COOLDOWN_HOURS * 60 * 60 * 1000;
+
 export function isAcceptedCourseStatus(status: string | undefined | null): boolean {
   const s = String(status || "").toUpperCase();
   return s === "ACCEPTED" || s === "APPROVED";
@@ -211,10 +221,12 @@ export async function createFreeCourseRegistrationRequest(params: {
   actionBaseUrl?: string;
   callerRole?: string;
   inMemoryCourses?: any[];
+  nowOverride?: Date;
 }): Promise<{
   ok: boolean;
   statusCode: number;
   message: string;
+  retryAfterSeconds?: number;
   request?: CourseRegistrationRecord;
 }> {
   const student = await resolveStudentInfo(params.studentId);
@@ -251,12 +263,37 @@ export async function createFreeCourseRegistrationRequest(params: {
     };
   }
 
-  // Max 1 PENDING request per student + course; prior REJECTED requests do NOT block re-requesting!
+  // Max 1 PENDING request per student + course
   if (existingForCourse.some((r) => String(r.status).toUpperCase() === "PENDING")) {
     return {
       ok: false,
       statusCode: 409,
       message: "A pending course registration request already exists for this course."
+    };
+  }
+
+  // Safety floor cooldown (adjustable later): limit re-requests after rejection to once per 24 hours
+  const nowMs = (params.nowOverride || new Date()).getTime();
+  const rejectedRequests = existingForCourse
+    .filter((r) => String(r.status).toUpperCase() === "REJECTED")
+    .map((r) => {
+      const ts = new Date(r.reviewed_at || r.created_at).getTime();
+      return Number.isFinite(ts) ? ts : 0;
+    })
+    .filter((ts) => ts > 0)
+    .sort((a, b) => b - a);
+
+  const latestRejectionMs = rejectedRequests[0];
+  if (latestRejectionMs && nowMs - latestRejectionMs < COURSE_REJECTION_COOLDOWN_MS) {
+    const remainingMs = COURSE_REJECTION_COOLDOWN_MS - (nowMs - latestRejectionMs);
+    const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+    const retryAfterHours = Math.max(1, Math.ceil(remainingMs / (60 * 60 * 1000)));
+    const nextAllowedIso = new Date(latestRejectionMs + COURSE_REJECTION_COOLDOWN_MS).toISOString();
+    return {
+      ok: false,
+      statusCode: 429,
+      retryAfterSeconds,
+      message: `Your previous registration request for '${course.name}' was declined. Please wait ${COURSE_REJECTION_COOLDOWN_HOURS} hours between re-requests for the same course (try again in ~${retryAfterHours}h, after ${nextAllowedIso}).`
     };
   }
 

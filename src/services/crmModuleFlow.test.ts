@@ -366,11 +366,23 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     });
     assert.equal(rejRes.ok, true);
 
-    // Student CAN immediately re-request after rejection
-    const req2 = await createFreeCourseRegistrationRequest({
+    // Student cannot immediately re-request within 24h after rejection -> HTTP 429 cooldown
+    const tooSoonReq = await createFreeCourseRegistrationRequest({
       studentId: stuId,
       courseId: "crs-g6",
       callerRole: "STUDENT"
+    });
+    assert.equal(tooSoonReq.ok, false);
+    assert.equal(tooSoonReq.statusCode, 429);
+    assert.ok((tooSoonReq.retryAfterSeconds || 0) > 0);
+
+    // Once 24 hours have passed, student CAN re-request cleanly
+    const after24h = new Date(Date.now() + 24 * 60 * 60 * 1000 + 60_000);
+    const req2 = await createFreeCourseRegistrationRequest({
+      studentId: stuId,
+      courseId: "crs-g6",
+      callerRole: "STUDENT",
+      nowOverride: after24h
     });
     assert.equal(req2.ok, true);
     assert.equal(req2.statusCode, 201);
@@ -559,5 +571,139 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     assert.ok(incompleteProfile.missingFields.includes("Student Email"));
     assert.ok(incompleteProfile.missingFields.includes("Parent Email"));
     assert.ok(incompleteProfile.missingFields.includes("Date of Birth"));
+  });
+
+  it("7. Per-session recurring billing: bills S1 at booking, S2 & S3 ~24h before each session, never bills attendance, refunds ONLY unconsumed sessions on cancel, and pauses on insufficient balance", async () => {
+    const stuId = "11111111-1111-4111-8111-111111111116";
+    // Reset student's wallet for crs-all cleanly to 5 tokens
+    tables.token_wallets = (tables.token_wallets || []).filter(
+      (w) => !(w.student_id === stuId && w.course_id === "crs-all")
+    );
+    tables.token_wallets.push({ student_id: stuId, course_id: "crs-all", balance: 5 });
+
+    // Seed accepted course registration for crs-all
+    tables.course_enrollment_requests!.push({
+      id: "reg-weekly-crs-all",
+      student_id: stuId,
+      course_id: "crs-all",
+      course_name: "Study Skills Workshop",
+      status: "ACCEPTED",
+      created_at: new Date("2026-12-01T12:00:00Z").toISOString(),
+    });
+
+    // Weekly Monday 10:00 AM CST (1 hr = 1 token per weekly session), starting 2026-12-14
+    const mondaySlotId = "slot-weekly-mon";
+    tables.schedules!.push({
+      id: mondaySlotId,
+      course_id: "crs-all",
+      course_name: "Study Skills Workshop",
+      teacher_id: "tch-1",
+      teacher_name: "Anita Rao",
+      day_of_week: "Monday",
+      start_time: "10:00 AM",
+      end_time: "11:00 AM",
+      time_slot: "10:00 AM - 11:00 AM",
+      duration_hours: 1,
+      max_students: 5,
+      max_capacity: 5,
+      is_active: true,
+      status: "active",
+      start_at: "2026-12-14T16:00:00.000Z", // Mon Dec 14, 10:00 AM CST
+      end_at: "2026-12-14T17:00:00.000Z",
+    });
+
+    // 1. Register on Dec 10 -> bills ONLY S1 (2026-12-14): balance 5 -> 4
+    const bookTime = new Date("2026-12-10T15:00:00Z");
+    const bookRes = await ScheduleSlotService.bookSlot(stuId, mondaySlotId, { nowOverride: bookTime });
+    assert.equal(bookRes.sessionDate, "2026-12-14");
+    assert.equal(bookRes.tokensDeducted, 1);
+    assert.equal(bookRes.balance, 4);
+
+    // Same-window bill call before S1 must NOT double-bill S1
+    const preS1Tick = await ScheduleSlotService.billUpcomingSessions({
+      nowUtc: new Date("2026-12-13T18:00:00Z"),
+      bookingId: bookRes.bookingId,
+    });
+    assert.equal(preS1Tick.billedCount, 0);
+    assert.equal(preS1Tick.skippedAlreadyBilled, 1);
+
+    // 2. S1 occurs (Dec 14) and attendance is marked PRESENT -> 0 tokens moved!
+    const attS1 = await markAttendance({
+      studentIdOrCode: stuId,
+      status: "PRESENT",
+      courseId: "crs-all",
+      courseName: "Study Skills Workshop",
+      scheduleId: mondaySlotId,
+      date: "2026-12-14",
+      hours: 1,
+      scanMethod: "TEACHER_ROLLCALL",
+    });
+    assert.equal(attS1.token.remaining, 4);
+
+    // 3. ~24h before S2 (Dec 21 10:00 AM CST = Dec 21 16:00 UTC) -> bills S2: balance 4 -> 3
+    const billS2 = await ScheduleSlotService.billUpcomingSessions({
+      nowUtc: new Date("2026-12-20T18:00:00Z"),
+      bookingId: bookRes.bookingId,
+    });
+    assert.equal(billS2.billedCount, 1);
+    assert.equal(billS2.billed[0]?.sessionDate, "2026-12-21");
+    assert.equal(billS2.billed[0]?.balance, 3);
+
+    // S2 occurs (Dec 21) and attendance is marked ABSENT (missed) -> 0 tokens moved, still consumed
+    const attS2 = await markAttendance({
+      studentIdOrCode: stuId,
+      status: "ABSENT",
+      courseId: "crs-all",
+      courseName: "Study Skills Workshop",
+      scheduleId: mondaySlotId,
+      date: "2026-12-21",
+      hours: 1,
+      scanMethod: "TEACHER_ROLLCALL",
+    });
+    assert.equal(attS2.token.remaining, 3);
+
+    // 4. ~24h before S3 (Dec 28 10:00 AM CST = Dec 28 16:00 UTC) -> bills S3: balance 3 -> 2
+    // Total 3 weekly sessions billed across S1, S2, S3 = 3 tokens.
+    const billS3 = await ScheduleSlotService.billUpcomingSessions({
+      nowUtc: new Date("2026-12-27T18:00:00Z"),
+      bookingId: bookRes.bookingId,
+    });
+    assert.equal(billS3.billedCount, 1);
+    assert.equal(billS3.billed[0]?.sessionDate, "2026-12-28");
+    assert.equal(billS3.billed[0]?.balance, 2);
+
+    // 5. Student cancels AFTER S2 occurred and BEFORE S3 occurs (Dec 27 20:00 UTC):
+    // S1 (consumed) = 0 refund, S2 (consumed) = 0 refund, S3 (upcoming/unconsumed) = 1 token refunded!
+    const cancelRes = await ScheduleSlotService.cancelBooking(
+      bookRes.bookingId,
+      stuId,
+      "Winter travel",
+      false,
+      new Date("2026-12-27T20:00:00Z")
+    );
+    assert.equal(cancelRes.tokensReleased, 1, "Must refund ONLY the 1 unconsumed upcoming session (S3), not 3 and not 0");
+    assert.equal(cancelRes.consumedSessions, 2);
+    assert.equal(cancelRes.unconsumedSessions, 1);
+
+    const getCrsAllWallet = () => tables.token_wallets!.find((w) => w.student_id === stuId && w.course_id === "crs-all");
+    assert.equal(getCrsAllWallet()?.balance, 3, "5 initial - 2 consumed sessions = 3 final balance");
+
+    // 6. Test PAUSED_NO_HOURS guard when running balance hits 0 before next session
+    getCrsAllWallet()!.balance = 1;
+    const bookRes2 = await ScheduleSlotService.bookSlot(stuId, mondaySlotId, {
+      nowOverride: new Date("2027-01-01T15:00:00Z"),
+    });
+    assert.equal(bookRes2.balance, 0);
+
+    // Next weekly occurrence (~Jan 10 for Jan 11) sees balance 0 < 1 -> refuses negative & pauses booking
+    const lowTick = await ScheduleSlotService.billUpcomingSessions({
+      nowUtc: new Date("2027-01-10T18:00:00Z"),
+      bookingId: bookRes2.bookingId,
+    });
+    assert.equal(lowTick.billedCount, 0);
+    assert.equal(lowTick.pausedCount, 1);
+    assert.equal(getCrsAllWallet()?.balance, 0, "Balance must never go negative");
+    const pausedEnr = tables.student_enrollments!.find((e) => e.id === bookRes2.bookingId);
+    assert.equal(pausedEnr.status, "PAUSED_NO_HOURS");
   });
 });

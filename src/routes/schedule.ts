@@ -586,7 +586,7 @@ router.post("/book", async (req, res): Promise<any> => {
 
     return res.status(200).json({
       success: true,
-      message: `Class slot booked! ${result.tokensDeducted || 1} token(s) deducted; added to instructor's Attendance roster.`,
+      message: `Class slot booked for ${result.sessionDate}! ${result.tokensDeducted || 1} token(s) reserved for the first session; added to instructor's Attendance roster.`,
       data: result
     });
   } catch (err: any) {
@@ -629,7 +629,7 @@ router.post("/cancel-booking", async (req, res): Promise<any> => {
     const result = await ScheduleSlotService.cancelBooking(booking_id, user?.id, reason, user.role === "ADMIN");
     return res.status(200).json({
       success: true,
-      message: `Booking cancelled. ${result.tokensReleased} token(s) refunded back to your course wallet.`,
+      message: `Booking cancelled. ${result.tokensReleased} unconsumed token(s) refunded back to your course wallet.`,
       data: result
     });
   } catch (err: any) {

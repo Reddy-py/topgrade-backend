@@ -37,6 +37,7 @@ import paymentRequestsRouter from "./routes/paymentRequests.js";
 import feeDuesRouter from "./routes/feeDues.js";
 import { TimedEmailScheduler } from "./services/timedEmailScheduler.js";
 import { initializeAutomatedEmailScheduler } from "./services/automatedEmailService.js";
+import { ScheduleSlotService } from "./services/scheduleSlotService.js";
 import { authenticateJwt } from "./middleware/auth.js";
 import { authorizePermission } from "./middleware/authorize.js";
 import { routeGuard, requireOwnStudent, requireOwnOrder } from "./middleware/guard.js";
@@ -459,11 +460,21 @@ app.post("/api/internal/tick", async (req, res) => {
   }
 
   try {
-    const result = await processDomainEvents();
+    const [result, billing] = await Promise.all([
+      processDomainEvents(),
+      ScheduleSlotService.billUpcomingSessions({ nowUtc: new Date() }).catch(() => ({
+        billedCount: 0,
+        pausedCount: 0,
+        resumedCount: 0
+      }))
+    ]);
     res.status(200).json({
       success: true,
       processedCount: result.processedCount,
       failedCount: result.failedCount,
+      sessionsBilled: billing.billedCount,
+      sessionsPaused: billing.pausedCount,
+      sessionsResumed: billing.resumedCount,
       timestamp: new Date().toISOString()
     });
   } catch (err: any) {

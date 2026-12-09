@@ -140,6 +140,151 @@ export function utcToCstParts(utcDate: Date) {
   };
 }
 
+function addDaysToIsoDate(isoDate: string, days: number): string {
+  const base = new Date(`${isoDate}T12:00:00Z`);
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
+/**
+ * Computes the next strictly-future weekly session occurrence for a recurring schedule slot
+ * in institute timezone (America/Chicago). Respects slot.start_at when scheduled in the future.
+ */
+export function getNextSessionOccurrenceUtc(
+  slot: any,
+  fromUtc: Date = new Date()
+): { sessionDate: string; startAtUtc: Date } {
+  const slotStartAt = slot?.start_at ? new Date(slot.start_at) : null;
+  const hasFutureStartAt = slotStartAt && !isNaN(slotStartAt.getTime()) && slotStartAt.getTime() > fromUtc.getTime();
+  const anchorUtc = hasFutureStartAt ? new Date(slotStartAt!.getTime() - 1000) : fromUtc;
+  const baseCstDate = utcToCstParts(anchorUtc).cstDate;
+  const startTimeStr =
+    slot?.start_time ||
+    (slotStartAt && !isNaN(slotStartAt.getTime()) ? utcToCstParts(slotStartAt).timeStr : "10:00 AM");
+  const targetDay = String(slot?.day_of_week || "").trim().toLowerCase();
+
+  if (targetDay) {
+    for (let offset = 0; offset <= 7; offset++) {
+      const candDate = addDaysToIsoDate(baseCstDate, offset);
+      const weekday = new Date(`${candDate}T12:00:00Z`)
+        .toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" })
+        .trim()
+        .toLowerCase();
+      if (weekday === targetDay) {
+        const candStart = cstDateTimeToUtc(candDate, startTimeStr);
+        if (candStart.getTime() > fromUtc.getTime() && (!hasFutureStartAt || candStart.getTime() >= slotStartAt!.getTime() - 60000)) {
+          return { sessionDate: candDate, startAtUtc: candStart };
+        }
+      }
+    }
+  }
+
+  // Fallback if slot has no day_of_week: use start_at (if future) or next calendar week from fromUtc
+  if (hasFutureStartAt) {
+    return {
+      sessionDate: utcToCstParts(slotStartAt!).cstDate,
+      startAtUtc: slotStartAt!
+    };
+  }
+  const fallbackDate = addDaysToIsoDate(utcToCstParts(fromUtc).cstDate, 1);
+  return {
+    sessionDate: fallbackDate,
+    startAtUtc: cstDateTimeToUtc(fallbackDate, startTimeStr)
+  };
+}
+
+function getSlotStartTimeStr(slot: any): string {
+  if (slot?.start_time) return String(slot.start_time);
+  if (slot?.start_at) {
+    const d = new Date(slot.start_at);
+    if (!isNaN(d.getTime())) return utcToCstParts(d).timeStr;
+  }
+  return "10:00 AM";
+}
+
+/**
+ * Calculates how many tokens billed to a booking belong to UNCONSUMED future sessions
+ * (sessions whose start timestamp is strictly after cancelTime). Sessions already
+ * started/occurred (attended or missed) remain consumed and are not refunded.
+ */
+async function computeUnconsumedBookingTokens(params: {
+  bookingId: string;
+  studentId: string;
+  slot: any;
+  fallbackQty: number;
+  cancelTime: Date;
+}): Promise<{
+  unconsumedTokens: number;
+  consumedSessions: number;
+  unconsumedSessions: number;
+}> {
+  const { bookingId, studentId, slot, fallbackQty, cancelTime } = params;
+  const startTimeStr = getSlotStartTimeStr(slot);
+  let ledgerRows: any[] = [];
+  try {
+    const { data } = await supabaseAdmin
+      .from("token_ledger")
+      .select("id, reason, ref, delta, hours, created_at")
+      .eq("student_id", studentId);
+    ledgerRows = Array.isArray(data) ? data : [];
+  } catch {
+    ledgerRows = [];
+  }
+
+  // Idempotency guard: if this booking was already refunded, return 0
+  const alreadyRefunded = ledgerRows.some(
+    (r) =>
+      String(r.reason || "").toUpperCase() === "REFUND" &&
+      String(r.ref || "") === `cancel-booking:${bookingId}`
+  );
+  if (alreadyRefunded) {
+    return { unconsumedTokens: 0, consumedSessions: 0, unconsumedSessions: 0 };
+  }
+
+  const sessionPrefix = `session-bill:${bookingId}:`;
+  const sessionCharges = ledgerRows.filter((r) => {
+    const refStr = String(r.ref || "");
+    const amt = Number(r.delta ?? r.hours ?? 0);
+    return refStr.startsWith(sessionPrefix) && amt < 0;
+  });
+
+  if (sessionCharges.length > 0) {
+    let unconsumedTokens = 0;
+    let consumedSessions = 0;
+    let unconsumedSessions = 0;
+
+    for (const row of sessionCharges) {
+      const sessionDate = String(row.ref).slice(sessionPrefix.length).slice(0, 10);
+      const qty = Math.max(1, Math.round(Math.abs(Number(row.delta ?? row.hours ?? fallbackQty))));
+      const sessionStartUtc = /^\d{4}-\d{2}-\d{2}$/.test(sessionDate)
+        ? cstDateTimeToUtc(sessionDate, startTimeStr)
+        : null;
+
+      if (sessionStartUtc && sessionStartUtc.getTime() > cancelTime.getTime()) {
+        unconsumedTokens += qty;
+        unconsumedSessions++;
+      } else {
+        consumedSessions++;
+      }
+    }
+
+    return { unconsumedTokens, consumedSessions, unconsumedSessions };
+  }
+
+  // Legacy single-charge compatibility (`booking:<bookingId>`)
+  const legacyCharge = ledgerRows.find((r) => String(r.ref || "") === `booking:${bookingId}`);
+  if (legacyCharge) {
+    const slotStart = slot?.start_at ? new Date(slot.start_at) : null;
+    if (!slotStart || isNaN(slotStart.getTime()) || slotStart.getTime() > cancelTime.getTime()) {
+      const qty = Math.max(1, Math.round(Math.abs(Number(legacyCharge.delta ?? legacyCharge.hours ?? fallbackQty))));
+      return { unconsumedTokens: qty, consumedSessions: 0, unconsumedSessions: 1 };
+    }
+    return { unconsumedTokens: 0, consumedSessions: 1, unconsumedSessions: 0 };
+  }
+
+  return { unconsumedTokens: 0, consumedSessions: 0, unconsumedSessions: 0 };
+}
+
 export class ScheduleSlotService {
   /**
    * List schedule slots from canonical public.schedules enriched with course, teacher, and student_enrollments.
@@ -575,9 +720,10 @@ export class ScheduleSlotService {
   }
 
   /**
-   * Cancels a schedule slot, ends enrollments, ALWAYS refunds reserved tokens, and notifies attendees.
+   * Cancels a schedule slot, ends enrollments, refunds ONLY unconsumed future session tokens, and notifies attendees.
    */
-  static async cancelSlot(slotId: string, cancelledBy?: string, reason?: string) {
+  static async cancelSlot(slotId: string, cancelledBy?: string, reason?: string, nowOverride?: Date) {
+    const cancelTime = nowOverride || new Date();
     const { data: slot, error: sErr } = await supabaseAdmin
       .from("schedules")
       .select("*")
@@ -588,7 +734,7 @@ export class ScheduleSlotService {
 
     await supabaseAdmin
       .from("schedules")
-      .update({ status: "cancelled", is_active: false, updated_at: new Date().toISOString() })
+      .update({ status: "cancelled", is_active: false, updated_at: cancelTime.toISOString() })
       .eq("id", slotId);
 
     const { data: enrollments } = await supabaseAdmin
@@ -602,7 +748,7 @@ export class ScheduleSlotService {
 
     await supabaseAdmin
       .from("student_enrollments")
-      .update({ status: "ENDED", end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .update({ status: "ENDED", end_date: cancelTime.toISOString(), updated_at: cancelTime.toISOString() })
       .eq("slot_id", slotId)
       .in("status", ["ACTIVE", "PAUSED_NO_HOURS"]);
 
@@ -618,17 +764,28 @@ export class ScheduleSlotService {
     for (const enr of enrList as any[]) {
       const qty = Math.max(1, Math.round(Number(enr.hours_total || slot.duration_hours || 1)));
       try {
-        const refund = await applyTokens({
+        const { unconsumedTokens } = await computeUnconsumedBookingTokens({
+          bookingId: enr.id,
           studentId: enr.student_id,
-          courseId: String(enr.course_id || slot.course_id),
-          delta: qty,
-          reason: "REFUND",
-          ref: `cancel-booking:${enr.id}`,
-          note: reason ? `Slot cancelled: ${reason}` : `Schedule slot cancelled (+${qty} token(s) refunded)`,
-          by: cancelledBy || "admin"
+          slot,
+          fallbackQty: qty,
+          cancelTime
         });
-        if (refund.applied) {
-          tokensReleased += qty;
+        if (unconsumedTokens > 0) {
+          const refund = await applyTokens({
+            studentId: enr.student_id,
+            courseId: String(enr.course_id || slot.course_id),
+            delta: unconsumedTokens,
+            reason: "REFUND",
+            ref: `cancel-booking:${enr.id}`,
+            note: reason
+              ? `Slot cancelled: ${reason}`
+              : `Schedule slot cancelled (+${unconsumedTokens} unconsumed session token(s) refunded)`,
+            by: cancelledBy || "admin"
+          });
+          if (refund.applied) {
+            tokensReleased += unconsumedTokens;
+          }
         }
       } catch (refErr: any) {
         console.warn("[cancelSlot] Token refund notice:", refErr?.message);
@@ -655,7 +812,7 @@ export class ScheduleSlotService {
         teacherName: slot.teacher_name || "Instructor",
         ...(slot.teacher_email ? { teacherEmail: slot.teacher_email } : {}),
         students: notifyStudents,
-        cancellationReason: reason || "Schedule slot cancelled by administrator (reserved tokens refunded)"
+        cancellationReason: reason || "Schedule slot cancelled by administrator (unconsumed session tokens refunded)"
       }).catch(() => undefined);
     }
 
@@ -680,11 +837,17 @@ export class ScheduleSlotService {
   }
 
   /**
-   * Enrolls a student in a slot:
-   * Requires accepted course registration, active slot + free seat, hours balance >= slot duration.
-   * Deducts reserved tokens atomically and rolls back enrollment cleanly on failure.
+   * Enrolls a student in a recurring slot (Option A per-session billing + PAUSED_NO_HOURS guard):
+   * Requires accepted course registration, active slot + free seat, hours balance >= 1 upcoming session.
+   * Charges ONLY the first upcoming weekly session at registration; subsequent weekly sessions are
+   * billed ~24h before occurrence by billUpcomingSessions().
    */
-  static async bookSlot(studentId: string, slotId: string, opts?: { skipApprovalCheck?: boolean }) {
+  static async bookSlot(
+    studentId: string,
+    slotId: string,
+    opts?: { skipApprovalCheck?: boolean; nowOverride?: Date }
+  ) {
+    const now = opts?.nowOverride || new Date();
     const { data: slot, error: sErr } = await supabaseAdmin
       .from("schedules")
       .select("*")
@@ -733,7 +896,7 @@ export class ScheduleSlotService {
     const activeCount = (existingEnr || []).filter((e: any) => {
       if (e.status === "ACTIVE") return true;
       if (e.status === "PAUSED_NO_HOURS" && e.paused_at) {
-        const days = (Date.now() - new Date(e.paused_at).getTime()) / (1000 * 3600 * 24);
+        const days = (now.getTime() - new Date(e.paused_at).getTime()) / (1000 * 3600 * 24);
         return days <= 14;
       }
       return true;
@@ -750,7 +913,7 @@ export class ScheduleSlotService {
       throw new Error("Student is already enrolled in this class slot.");
     }
 
-    // Check live course token balance across unified wallets + ledger
+    // Check live course token balance across unified wallets + ledger for the first session
     const requiredTokens = Math.max(1, Math.round(Number(slot.duration_hours || 1.0)));
     const wallets = await getBalances(studentId);
     const courseWallet = wallets.find(w =>
@@ -772,9 +935,12 @@ export class ScheduleSlotService {
     balance = Math.max(0, balance);
     if (balance <= 0 || balance < requiredTokens) {
       throw new Error(
-        `Out of credits / insufficient tokens for '${slot.course_name || course?.name || "this course"}'. Required: ${requiredTokens} token(s), Available: ${balance} token(s). Please buy course tokens first.`
+        `Out of credits / insufficient tokens for '${slot.course_name || course?.name || "this course"}'. Required for first session: ${requiredTokens} token(s), Available: ${balance} token(s). Please buy course tokens first.`
       );
     }
+
+    // Compute exact date of the first upcoming session occurrence
+    const firstSession = getNextSessionOccurrenceUtc(slot, now);
 
     // Insert enrollment
     const enrollmentId = 'enr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
@@ -788,7 +954,7 @@ export class ScheduleSlotService {
         plan: "HOURS",
         hours_total: requiredTokens,
         status: "ACTIVE",
-        created_at: new Date().toISOString()
+        created_at: now.toISOString()
       })
       .select()
       .single();
@@ -797,7 +963,8 @@ export class ScheduleSlotService {
       throw new Error(`Enrollment failed: ${enrErr.message}`);
     }
 
-    // Deduct 1 token (for 1hr) or 2 tokens (for 2hr) immediately on schedule registration; rollback enrollment on failure
+    // Deduct tokens ONLY for the first upcoming session; future weekly sessions are billed ~24h before occurrence
+    const sessionBillRef = `session-bill:${enrollmentId}:${firstSession.sessionDate}`;
     let deduction: { balance: number; applied: boolean };
     try {
       deduction = await applyTokens({
@@ -805,8 +972,8 @@ export class ScheduleSlotService {
         courseId: String(slot.course_id),
         delta: -requiredTokens,
         reason: "ADJUSTMENT",
-        ref: `booking:${enrollmentId}`,
-        note: `Class registration: ${slot.course_name || course?.name || "Course"} (${slot.day_of_week || ""} ${slot.time_slot || ""}) — ${requiredTokens} token(s)`,
+        ref: sessionBillRef,
+        note: `Session reservation (${firstSession.sessionDate}): ${slot.course_name || course?.name || "Course"} (${slot.day_of_week || ""} ${slot.time_slot || ""}) — ${requiredTokens} token(s)`,
         by: "schedule-booking",
       });
     } catch (tokErr: any) {
@@ -823,7 +990,7 @@ export class ScheduleSlotService {
       await supabaseAdmin
         .from("token_ledger")
         .update({ ref_booking_id: enrollmentId })
-        .eq("ref", `booking:${enrollmentId}`);
+        .eq("ref", sessionBillRef);
     } catch {}
 
     void recordDomainEvent({
@@ -835,6 +1002,7 @@ export class ScheduleSlotService {
         student_id: studentId,
         course_id: slot.course_id,
         duration_hours: requiredTokens,
+        first_session_date: firstSession.sessionDate,
         tokens_deducted: requiredTokens,
         remaining_balance: deduction.balance
       }
@@ -843,15 +1011,199 @@ export class ScheduleSlotService {
     return {
       success: true,
       bookingId: newEnr.id,
+      sessionDate: firstSession.sessionDate,
+      sessionStartAt: firstSession.startAtUtc.toISOString(),
       tokensDeducted: requiredTokens,
       balance: deduction.balance
     };
   }
 
   /**
-   * Cancels a student's enrollment in a slot and ALWAYS refunds reserved tokens back to their course wallet.
+   * Periodic per-session billing worker (Option A + PAUSED_NO_HOURS):
+   * Runs ahead of each weekly recurring occurrence (default 24h window).
+   * - Idempotent per (enrollment, sessionDate) via ref `session-bill:<bookingId>:<YYYY-MM-DD>`.
+   * - If balance >= slot.duration_hours: debits tokens and keeps/resumes ACTIVE.
+   * - If balance < slot.duration_hours: refuses negative balance and transitions enrollment to PAUSED_NO_HOURS.
    */
-  static async cancelBooking(bookingId: string, cancelledBy?: string, reason?: string, _isAdminCancel = false) {
+  static async billUpcomingSessions(opts?: {
+    nowUtc?: Date;
+    lookaheadHours?: number;
+    bookingId?: string;
+    slotId?: string;
+  }): Promise<{
+    billedCount: number;
+    pausedCount: number;
+    resumedCount: number;
+    skippedAlreadyBilled: number;
+    billed: Array<{ bookingId: string; studentId: string; sessionDate: string; tokensDeducted: number; balance: number }>;
+    paused: Array<{ bookingId: string; studentId: string; sessionDate: string; requiredTokens: number; availableTokens: number }>;
+  }> {
+    const nowUtc = opts?.nowUtc || new Date();
+    const lookaheadMs = Math.max(1, opts?.lookaheadHours ?? 24) * 3600 * 1000;
+
+    let enrQuery = supabaseAdmin
+      .from("student_enrollments")
+      .select("id, slot_id, student_id, course_id, hours_total, status, paused_at, created_at")
+      .in("status", ["ACTIVE", "PAUSED_NO_HOURS"]);
+    if (opts?.bookingId) enrQuery = enrQuery.eq("id", opts.bookingId);
+    if (opts?.slotId) enrQuery = enrQuery.eq("slot_id", opts.slotId);
+
+    const { data: enrollments } = await enrQuery;
+    const enrList = (enrollments || []).filter((e: any) => Boolean(e.slot_id));
+    if (enrList.length === 0) {
+      return { billedCount: 0, pausedCount: 0, resumedCount: 0, skippedAlreadyBilled: 0, billed: [], paused: [] };
+    }
+
+    const slotIds = Array.from(new Set(enrList.map((e: any) => String(e.slot_id))));
+    const { data: slotsData } = await supabaseAdmin
+      .from("schedules")
+      .select("*")
+      .in("id", slotIds);
+    const slotMap = new Map<string, any>((slotsData || []).map((s: any) => [String(s.id), s]));
+
+    const billed: Array<{ bookingId: string; studentId: string; sessionDate: string; tokensDeducted: number; balance: number }> = [];
+    const paused: Array<{ bookingId: string; studentId: string; sessionDate: string; requiredTokens: number; availableTokens: number }> = [];
+    let resumedCount = 0;
+    let skippedAlreadyBilled = 0;
+
+    for (const enr of enrList as any[]) {
+      const slot = slotMap.get(String(enr.slot_id));
+      if (!slot || slot.is_active === false || slot.status === "cancelled") continue;
+
+      const nextOcc = getNextSessionOccurrenceUtc(slot, nowUtc);
+      const msUntilStart = nextOcc.startAtUtc.getTime() - nowUtc.getTime();
+      if (msUntilStart <= 0 || msUntilStart > lookaheadMs) {
+        continue; // Outside billing lead window
+      }
+
+      const billRef = `session-bill:${enr.id}:${nextOcc.sessionDate}`;
+      const { data: stuLedger } = await supabaseAdmin
+        .from("token_ledger")
+        .select("id, reason, ref")
+        .eq("student_id", enr.student_id);
+
+      const alreadyBilled = (stuLedger || []).some(
+        (l: any) => String(l.ref || "") === billRef && String(l.reason || "").toUpperCase() === "ADJUSTMENT"
+      );
+      if (alreadyBilled) {
+        skippedAlreadyBilled++;
+        continue;
+      }
+
+      const requiredTokens = Math.max(1, Math.round(Number(slot.duration_hours || enr.hours_total || 1)));
+      const courseId = String(enr.course_id || slot.course_id);
+      const wallets = await getBalances(enr.student_id);
+      const courseWallet = wallets.find(
+        w =>
+          String(w.courseId) === courseId ||
+          String(w.courseName || "").trim().toLowerCase() === String(slot.course_name || "").trim().toLowerCase()
+      );
+      let availableTokens = courseWallet ? Number(courseWallet.balance || 0) : 0;
+      if (!courseWallet) {
+        const { data: walletRow } = await supabaseAdmin
+          .from("token_wallets")
+          .select("balance")
+          .eq("student_id", enr.student_id)
+          .eq("course_id", courseId)
+          .maybeSingle();
+        availableTokens = Number(walletRow?.balance || 0);
+      }
+      availableTokens = Math.max(0, availableTokens);
+
+      if (availableTokens < requiredTokens) {
+        if (enr.status !== "PAUSED_NO_HOURS") {
+          await supabaseAdmin
+            .from("student_enrollments")
+            .update({
+              status: "PAUSED_NO_HOURS",
+              paused_at: nowUtc.toISOString(),
+              updated_at: nowUtc.toISOString()
+            })
+            .eq("id", enr.id);
+
+          void recordDomainEvent({
+            type: "enrollment.paused",
+            entity: "student_enrollments",
+            entity_id: enr.id,
+            payload: {
+              reason: "PAUSED_NO_HOURS",
+              slot_id: slot.id,
+              student_id: enr.student_id,
+              course_id: courseId,
+              session_date: nextOcc.sessionDate,
+              required_tokens: requiredTokens,
+              available_tokens: availableTokens
+            }
+          });
+        }
+        paused.push({
+          bookingId: enr.id,
+          studentId: enr.student_id,
+          sessionDate: nextOcc.sessionDate,
+          requiredTokens,
+          availableTokens
+        });
+        continue;
+      }
+
+      const ded = await applyTokens({
+        studentId: enr.student_id,
+        courseId,
+        delta: -requiredTokens,
+        reason: "ADJUSTMENT",
+        ref: billRef,
+        note: `Weekly class session (${nextOcc.sessionDate}): ${slot.course_name || "Course"} (${slot.day_of_week || ""} ${slot.time_slot || ""}) — ${requiredTokens} token(s)`,
+        by: "session-scheduler"
+      });
+
+      if (ded.applied) {
+        try {
+          await supabaseAdmin
+            .from("token_ledger")
+            .update({ ref_booking_id: enr.id })
+            .eq("ref", billRef);
+        } catch {}
+
+        if (enr.status === "PAUSED_NO_HOURS") {
+          await supabaseAdmin
+            .from("student_enrollments")
+            .update({ status: "ACTIVE", paused_at: null, updated_at: nowUtc.toISOString() })
+            .eq("id", enr.id);
+          resumedCount++;
+        }
+
+        billed.push({
+          bookingId: enr.id,
+          studentId: enr.student_id,
+          sessionDate: nextOcc.sessionDate,
+          tokensDeducted: requiredTokens,
+          balance: ded.balance
+        });
+      }
+    }
+
+    return {
+      billedCount: billed.length,
+      pausedCount: paused.length,
+      resumedCount,
+      skippedAlreadyBilled,
+      billed,
+      paused
+    };
+  }
+
+  /**
+   * Cancels a student's enrollment in a slot and refunds ONLY tokens reserved for UNCONSUMED future sessions.
+   * Past/started sessions (attended or missed) remain consumed and are never refunded.
+   */
+  static async cancelBooking(
+    bookingId: string,
+    cancelledBy?: string,
+    reason?: string,
+    _isAdminCancel = false,
+    nowOverride?: Date
+  ) {
+    const cancelTime = nowOverride || new Date();
     const { data: enr, error } = await supabaseAdmin
       .from("student_enrollments")
       .select("*")
@@ -860,44 +1212,59 @@ export class ScheduleSlotService {
 
     if (error || !enr) throw new Error("Enrollment not found.");
     if (enr.status === "CANCELLED" || enr.status === "ENDED") {
-      return { success: true, tokensReleased: 0, policy: "Already cancelled" };
+      return { success: true, tokensReleased: 0, consumedSessions: 0, unconsumedSessions: 0, policy: "Already cancelled" };
     }
 
     await supabaseAdmin
       .from("student_enrollments")
-      .update({ status: "ENDED", end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .update({ status: "ENDED", end_date: cancelTime.toISOString(), updated_at: cancelTime.toISOString() })
       .eq("id", bookingId);
 
-    // Always refund reserved booking tokens when a student unregisters or admin removes booking (per A3)
-    let tokensReleased = 0;
-    try {
-      const { data: bookingDebit } = await supabaseAdmin
-        .from("token_ledger")
-        .select("id")
-        .eq("ref", `booking:${bookingId}`)
-        .maybeSingle();
+    const { data: slotRow } = await supabaseAdmin
+      .from("schedules")
+      .select("*")
+      .eq("id", enr.slot_id)
+      .maybeSingle();
 
-      const qty = Math.max(1, Math.round(Number(enr.hours_total || 1)));
-      if (bookingDebit || enr.hours_total) {
+    const fallbackQty = Math.max(1, Math.round(Number(enr.hours_total || slotRow?.duration_hours || 1)));
+    let tokensReleased = 0;
+    let consumedSessions = 0;
+    let unconsumedSessions = 0;
+
+    try {
+      const calc = await computeUnconsumedBookingTokens({
+        bookingId,
+        studentId: enr.student_id,
+        slot: slotRow,
+        fallbackQty,
+        cancelTime
+      });
+      consumedSessions = calc.consumedSessions;
+      unconsumedSessions = calc.unconsumedSessions;
+
+      if (calc.unconsumedTokens > 0) {
         const r = await applyTokens({
           studentId: enr.student_id,
           courseId: enr.course_id,
-          delta: qty,
+          delta: calc.unconsumedTokens,
           reason: "REFUND",
           ref: `cancel-booking:${bookingId}`,
-          note: reason ? `Booking cancelled: ${reason}` : `Class registration cancelled (+${qty} token(s) refunded)`,
+          note: reason
+            ? `Booking cancelled: ${reason}`
+            : `Class registration cancelled (+${calc.unconsumedTokens} unconsumed session token(s) refunded; ${consumedSessions} occurred session(s) retained)`,
           by: cancelledBy || "portal",
         });
-        if (r.applied) tokensReleased = qty;
+        if (r.applied) tokensReleased = calc.unconsumedTokens;
       }
     } catch {}
 
     // Notify student/parents of schedule unregistration / cancellation (non-blocking)
     try {
-      const [{ data: stuRow }, { data: slotRow }] = await Promise.all([
-        supabaseAdmin.from("students").select("id, name, email, parent_emails").eq("id", enr.student_id).maybeSingle(),
-        supabaseAdmin.from("schedules").select("*").eq("id", enr.slot_id).maybeSingle()
-      ]);
+      const { data: stuRow } = await supabaseAdmin
+        .from("students")
+        .select("id, name, email, parent_emails")
+        .eq("id", enr.student_id)
+        .maybeSingle();
       if (stuRow && slotRow) {
         void sendScheduleClassEvent({
           actionType: "CLASS_CANCELLED",
@@ -913,7 +1280,9 @@ export class ScheduleSlotService {
             ...(stuRow.email ? { email: stuRow.email } : {}),
             parentEmails: Array.isArray(stuRow.parent_emails) ? stuRow.parent_emails : []
           }],
-          cancellationReason: reason || `Schedule registration cancelled (${tokensReleased} token(s) refunded to course wallet)`
+          cancellationReason:
+            reason ||
+            `Schedule registration cancelled (${tokensReleased} unconsumed token(s) refunded; ${consumedSessions} past session(s) retained)`
         }).catch(() => undefined);
       }
     } catch {}
@@ -926,14 +1295,18 @@ export class ScheduleSlotService {
         slot_id: enr.slot_id,
         student_id: enr.student_id,
         course_id: enr.course_id,
-        tokens_released: tokensReleased
+        tokens_released: tokensReleased,
+        consumed_sessions: consumedSessions,
+        unconsumed_sessions: unconsumedSessions
       }
     });
 
     return {
       success: true,
       tokensReleased,
-      policy: "Cancelled: reserved tokens refunded to course wallet"
+      consumedSessions,
+      unconsumedSessions,
+      policy: `Cancelled: refunded ${tokensReleased} unconsumed token(s); retained ${consumedSessions} occurred session(s)`
     };
   }
 
