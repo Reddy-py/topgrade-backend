@@ -534,9 +534,9 @@ export async function notifyTeacherUpdated(
 router.put("/edit/:id", updateTeacherHandler);
 router.put("/:id", updateTeacherHandler);
 
-// DELETE: Delete faculty teacher profile
+// DELETE: Archive faculty teacher profile & reopen assigned slots server-side
 export const deleteTeacherHandler = async (req: express.Request, res: express.Response) => {
-  const teacherId = String(req.params.id);
+  const teacherId = String(req.params.id || "").trim();
   if (!teacherId) {
     return res.status(400).json({ success: false, message: "Teacher ID is required." });
   }
@@ -546,37 +546,56 @@ export const deleteTeacherHandler = async (req: express.Request, res: express.Re
 
   let targetTeacher: any = null;
   try {
-    const { data: target } = await supabaseAdmin
-      .from("teachers")
-      .select("*")
-      .or(`id.eq.${teacherId},teacher_id_code.eq.${teacherId}`)
-      .maybeSingle();
+    if (isUUID(teacherId)) {
+      const { data, error } = await supabaseAdmin.from("teachers").select("*").eq("id", teacherId).maybeSingle();
+      if (error) throw new Error(error.message);
+      targetTeacher = data;
+    }
+    if (!targetTeacher) {
+      const { data, error } = await supabaseAdmin.from("teachers").select("*").eq("teacher_id_code", teacherId).maybeSingle();
+      if (error) throw new Error(error.message);
+      targetTeacher = data;
+    }
 
-    targetTeacher = target;
+    if (!targetTeacher) {
+      return res.status(404).json({ success: false, message: `Teacher '${teacherId}' not found.` });
+    }
 
-    const realTeacherId = targetTeacher?.id || (isUUID(teacherId) ? teacherId : null);
+    const realTeacherId = targetTeacher.id || (isUUID(teacherId) ? teacherId : null);
+
+    // Server-side schedule clearing: reopen slots taught by this teacher before archiving
     if (realTeacherId) {
-      try {
-        await supabaseAdmin.from("schedules").update({ teacher_id: null, teacher_name: null, open_for_teachers: true }).eq("teacher_id", realTeacherId);
-        await supabaseAdmin.from("teacher_slot_claims").delete().eq("teacher_id", realTeacherId);
-      } catch (unlinkErr: any) {
-        console.warn("Notice unlinking teacher from slots:", unlinkErr?.message);
-      }
+      const { error: schedIdErr } = await supabaseAdmin
+        .from("schedules")
+        .update({ teacher_id: null, teacher_name: null, open_for_teachers: true })
+        .eq("teacher_id", realTeacherId);
+      if (schedIdErr) throw new Error(`Failed to reopen teacher schedules: ${schedIdErr.message}`);
+
+      await supabaseAdmin.from("teacher_slot_claims").delete().eq("teacher_id", realTeacherId);
     }
-    if (targetTeacher?.name) {
-      try {
-        await supabaseAdmin.from("schedules").update({ teacher_id: null, teacher_name: null, open_for_teachers: true }).eq("teacher_name", targetTeacher.name);
-      } catch {}
+    if (targetTeacher.teacher_id_code && targetTeacher.teacher_id_code !== realTeacherId) {
+      const { error: schedCodeErr } = await supabaseAdmin
+        .from("schedules")
+        .update({ teacher_id: null, teacher_name: null, open_for_teachers: true })
+        .eq("teacher_id", targetTeacher.teacher_id_code);
+      if (schedCodeErr) throw new Error(`Failed to reopen teacher code schedules: ${schedCodeErr.message}`);
+    }
+    if (targetTeacher.name) {
+      const { error: schedNameErr } = await supabaseAdmin
+        .from("schedules")
+        .update({ teacher_id: null, teacher_name: null, open_for_teachers: true })
+        .eq("teacher_name", targetTeacher.name);
+      if (schedNameErr) throw new Error(`Failed to reopen named teacher schedules: ${schedNameErr.message}`);
     }
 
-    // TASK 19 Part B: Teachers are ARCHIVED (never erased); their open slots become open for teachers and their claims are removed, with an email to admin
-    if (realTeacherId) {
-      await supabaseAdmin.from("teachers").update({ status: "Archived", is_active: false, updated_at: new Date().toISOString() }).eq("id", realTeacherId);
-    } else {
-      await supabaseAdmin.from("teachers").update({ status: "Archived", is_active: false, updated_at: new Date().toISOString() }).eq("teacher_id_code", teacherId);
-    }
+    // TASK 19 Part B: Teachers are ARCHIVED (never erased); slots reopened with an email to admin
+    const archivePatch = { status: "Archived", is_active: false, updated_at: new Date().toISOString() };
+    const { error: archErr } = realTeacherId
+      ? await supabaseAdmin.from("teachers").update(archivePatch).eq("id", realTeacherId)
+      : await supabaseAdmin.from("teachers").update(archivePatch).eq("teacher_id_code", teacherId);
+    if (archErr) throw new Error(`Failed to archive teacher: ${archErr.message}`);
 
-    if (targetTeacher?.email) {
+    if (targetTeacher.email) {
       await supabaseAdmin.from("profiles").update({ is_active: false }).eq("email", targetTeacher.email);
     }
 
@@ -590,29 +609,33 @@ export const deleteTeacherHandler = async (req: express.Request, res: express.Re
           name: "Administrator"
         }
       ],
-      subject: `Teacher Archived: ${targetTeacher?.name || teacherId}`,
-      message: `Teacher ${targetTeacher?.name || teacherId} has been archived. Their open slots have been made available for other teachers to claim.`
+      subject: `Teacher Archived: ${targetTeacher.name || teacherId}`,
+      message: `Teacher ${targetTeacher.name || teacherId} has been archived. Their open slots have been made available for other teachers to claim.`
     });
   } catch (err: any) {
-    console.warn("Supabase teacher archive notice:", err?.message);
+    console.warn("Supabase teacher archive error:", err?.message);
+    return res.status(500).json({
+      success: false,
+      message: err?.message || "Failed to archive teacher and reopen assigned schedules."
+    });
   }
 
   void recordDomainEvent({
     type: "teacher.archived",
     entity: "teachers",
-    entity_id: targetTeacher?.id || teacherId,
+    entity_id: targetTeacher.id || teacherId,
     payload: {
-      teacher_id: targetTeacher?.id || teacherId,
-      teacher_id_code: targetTeacher?.teacher_id_code,
-      name: targetTeacher?.name || teacherId,
+      teacher_id: targetTeacher.id || teacherId,
+      teacher_id_code: targetTeacher.teacher_id_code,
+      name: targetTeacher.name || teacherId,
       actor: (req as any).user?.email || "Admin"
     }
   });
 
-  res.status(200).json({
+  return res.status(200).json({
     success: true,
     archived: true,
-    message: `Teacher '${targetTeacher?.name || teacherId}' archived successfully. Assigned slots reopened.`,
+    message: `Teacher '${targetTeacher.name || teacherId}' archived successfully. Assigned slots reopened.`,
     data: targetTeacher
   });
 };

@@ -11,7 +11,7 @@ import {
   toggleStudentStatusService,
   updateStudentService
 } from "./studentService.js";
-import { updateTeacherHandler } from "../routes/teachers.js";
+import { updateTeacherHandler, deleteTeacherHandler } from "../routes/teachers.js";
 import {
   createFreeCourseRegistrationRequest,
   decideCourseRegistrationRequest,
@@ -990,5 +990,46 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     assert.ok(digestRow, "ADMIN_DAILY_DIGEST must be created");
     assert.deepEqual(digestRow.recipients, ["tglbiz101@gmail.com"]);
     assert.ok(simulatedDigestOut.includes("2026-12-22"));
+  });
+
+  it("10. deleteTeacherHandler reopens assigned schedules server-side, archives teacher, and aborts cleanly on failure", async () => {
+    const delTeacherUuid = "99999999-9999-4999-8999-999999999901";
+    tables.teachers!.push({
+      id: delTeacherUuid,
+      teacher_id_code: "TGT901",
+      name: "Delete Test Teacher",
+      email: "del.teacher@example.org",
+      status: "Active"
+    });
+    tables.schedules!.push({
+      id: "slot-del-1",
+      course_id: "crs-g6",
+      course_name: "Middle School Robotics",
+      teacher_id: delTeacherUuid,
+      teacher_name: "Delete Test Teacher",
+      open_for_teachers: false,
+      status: "active",
+      is_active: true
+    });
+
+    // Missing teacher returns 404 cleanly
+    const notFound = makeReqRes({}, {}, { id: "admin-1", role: "ADMIN" });
+    notFound.req.params = { id: "nonexistent-tch" };
+    await deleteTeacherHandler(notFound.req, notFound.res);
+    assert.equal(notFound.getStatus(), 404);
+
+    // Valid delete reopens slot & archives teacher server-side
+    const delOk = makeReqRes({}, {}, { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" });
+    delOk.req.params = { id: delTeacherUuid };
+    await deleteTeacherHandler(delOk.req, delOk.res);
+    assert.equal(delOk.getStatus(), 200);
+    assert.equal(delOk.getBody()?.archived, true);
+
+    const reopenedSlot = tables.schedules!.find((s) => s.id === "slot-del-1");
+    assert.equal(reopenedSlot?.teacher_id, null);
+    assert.equal(reopenedSlot?.open_for_teachers, true);
+    const archivedTeacher = tables.teachers!.find((t) => t.id === delTeacherUuid);
+    assert.equal(archivedTeacher?.status, "Archived");
+    assert.equal(archivedTeacher?.is_active, false);
   });
 });
