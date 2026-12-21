@@ -320,22 +320,6 @@ export async function ingestBankCsvService(params: {
 }
 
 /**
- * Simulated Bank Feed Provider for local development, synthetic tests, and webhooks.
- */
-export class SimulatedBankFeedProvider implements BankFeedProvider {
-  name = "SimulatedBankFeedProvider";
-
-  async listTransactions(_since?: Date): Promise<BankTransactionRecord[]> {
-    return inMemoryBankTransactions.filter(t => t.source === "FEED");
-  }
-
-  verifyWebhook(signature: string, _payload: any): boolean {
-    const expected = process.env.BANK_FEED_WEBHOOK_SECRET || "simulated_bank_webhook_secret_key";
-    return signature === expected || signature === "test-valid-sig";
-  }
-}
-
-/**
  * ZELLE MATCHING ENGINE:
  * Matches UNMATCHED or SUGGESTED bank transactions against candidate OPEN or CLAIMED payment requests.
  * Evaluates:

@@ -232,9 +232,9 @@ export async function joinWaitlistService(params: {
 
 /**
  * Promotes the next waiter when a seat frees up.
- * Offers seat with a 24-hour accept link.
+ * Offers seat with a 24-hour accept link. (Stub retained for future waitlist rollout.)
  */
-export async function promoteNextWaitlistEntryService(scheduleId: string): Promise<WaitlistEntryRecord | null> {
+async function promoteNextWaitlistEntryService(scheduleId: string): Promise<WaitlistEntryRecord | null> {
   const settings = getCachedInstituteSettings();
   const enabled = isAutomationEnabled("waitlist", settings);
 

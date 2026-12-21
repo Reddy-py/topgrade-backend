@@ -1,20 +1,5 @@
 export type EnrollmentStage = "FORM_SUBMITTED" | "UNDER_REVIEW" | "APPROVED" | "ACTIVATED" | "DE_ENROLLED";
 
-export interface EnrollmentStateContext {
-  enrollmentId: string;
-  leadId?: string;
-  studentName: string;
-  email: string;
-  primaryMobile: string;
-  dob: string;
-  address: string;
-  academicGrade: string;
-  currentStatus: EnrollmentStage;
-  financialWaiver: boolean;
-  transportWaiver: boolean;
-  mediaWaiver: boolean;
-}
-
 export class EnrollmentService {
   /**
    * Auto-calculates dynamic age from Date of Birth string (YYYY-MM-DD)

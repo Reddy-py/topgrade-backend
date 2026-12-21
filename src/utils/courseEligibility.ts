@@ -2,22 +2,6 @@
  * Deterministic grade parsing and eligibility matching for courses & students.
  */
 
-export const CANONICAL_GRADE_LEVELS = [
-  "Kindergarten",
-  "Grade 1",
-  "Grade 2",
-  "Grade 3",
-  "Grade 4",
-  "Grade 5",
-  "Grade 6",
-  "Grade 7",
-  "Grade 8",
-  "Grade 9",
-  "Grade 10",
-  "Grade 11",
-  "Grade 12",
-] as const;
-
 function parseGradeNumber(rawGrade: unknown): number | null {
   if (rawGrade === null || rawGrade === undefined) return null;
   const s = String(rawGrade).trim().toLowerCase();

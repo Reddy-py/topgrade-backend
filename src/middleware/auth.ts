@@ -86,7 +86,6 @@ export const authenticateJwt = async (
       const role = String(profile?.role || "").toUpperCase();
       const active = String(profile?.status || "").toLowerCase() === "active";
       if (!profile || !active || !isUserRole(role)) {
-        console.log("AUTH FAILURE DETAILS:", { userId: user.id, profile, role, active, isRole: isUserRole(role) });
         profileCache.delete(user.id);
         res.status(403).json({ success: false, message: "Forbidden: this account is not active or has no valid role." });
         return;

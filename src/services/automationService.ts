@@ -14,15 +14,6 @@ export interface AutomationPreviewRow {
   created_at: string;
 }
 
-export interface AutomationStatusSummary {
-  key: AutomationKey;
-  enabled: boolean;
-  killSwitchActive: boolean;
-  lastRunAt?: string;
-  previewCount: number;
-  latestPreview?: any;
-}
-
 // In-memory fallback stores for offline testing / sandbox
 export const inMemoryAutomationPreviews: AutomationPreviewRow[] = [];
 const inMemoryAutomationClaims = new Set<string>();
@@ -99,39 +90,6 @@ export async function getLatestAutomationPreviews(automationKey?: AutomationKey)
     return inMemoryAutomationPreviews.filter(p => p.automation_key === automationKey);
   }
   return inMemoryAutomationPreviews;
-}
-
-/**
- * Checks whether a specific automation action has already been claimed for a date.
- * Guarantees zero duplicate email sends even across two server instances or restarts.
- */
-export async function isAutomationClaimed(
-  claimType: string,
-  entityId: string,
-  claimedDate?: string
-): Promise<boolean> {
-  const dateStr = claimedDate || getChicagoToday();
-  const memoryKey = `${claimType}::${entityId}::${dateStr}`;
-  if (inMemoryAutomationClaims.has(memoryKey)) {
-    return true;
-  }
-
-  try {
-    const { data } = await supabaseAdmin
-      .from("automation_claims")
-      .select("id")
-      .eq("claim_type", claimType)
-      .eq("entity_id", entityId)
-      .eq("claimed_date", dateStr)
-      .maybeSingle();
-
-    if (data) {
-      inMemoryAutomationClaims.add(memoryKey);
-      return true;
-    }
-  } catch {}
-
-  return false;
 }
 
 /**

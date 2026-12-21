@@ -71,45 +71,6 @@ export async function sendNewStudentRegistrationSummary(student: any): Promise<b
   return res.success;
 }
 
-export async function sendNewStudentAdminAlert(student: any): Promise<boolean> {
-  const templateKey = "NEW_STUDENT_ADMIN_ALERT";
-  const settings = getCachedInstituteSettings();
-  const adminEmail = getPrimaryAdminEmail();
-
-  const tpl = await renderTemplate(templateKey, {
-    student_name: student.fullName || student.name,
-    student_code: student.studentCode || student.student_id_code,
-    school: student.school || "N/A",
-    grade: student.grade || "N/A",
-    program_type: student.program_type || "TUTORING",
-    parent_emails: (student.parentEmails || student.parent_emails || []).join(", ") || "None",
-    student_email: student.email || "None",
-    courses: Array.isArray(student.allocatedCourses) ? student.allocatedCourses.map((c: any) => c.courseName).join(", ") : (student.program || "General Curriculum"),
-    created_at: new Date().toLocaleString("en-US", { timeZone: settings.timezone || "America/New_York" })
-  });
-
-  if (!tpl.enabled) return false;
-
-  const res = await dispatchMultiChannelNotification({
-    eventType: "ADMISSION_APPROVED",
-    subject: tpl.subject,
-    message: tpl.htmlBody,
-    recipients: [{ role: "ADMIN", email: adminEmail, name: "Admin Officer" }]
-  });
-
-  await logEmail(
-    "NEW_STUDENT_REGISTERED",
-    student.id || student.studentCode,
-    instituteToday(),
-    [adminEmail],
-    tpl.subject,
-    statusFromDispatch(res),
-    res.failures.join("; ") || undefined,
-    tpl.htmlBody
-  );
-  return res.success;
-}
-
 // ---------------------------------------------------------------------------
 // EVENT 2: Student Details Updated (student-else-parent)
 // ---------------------------------------------------------------------------

@@ -185,9 +185,3 @@ export async function deleteLocation(id: string): Promise<boolean> {
   inMemoryLocations = inMemoryLocations.filter(l => l.id !== existing.id);
   return true;
 }
-
-// Reset cache helper for tests
-export function resetLocationsForTesting(): void {
-  inMemoryLocations = [...DEFAULT_LOCATIONS];
-  lastLocationsSync = 0;
-}

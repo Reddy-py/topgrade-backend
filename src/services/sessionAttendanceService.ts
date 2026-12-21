@@ -53,13 +53,6 @@ interface TeacherSessionSubmitInput {
 
 export const classSessionQrStore: ClassSessionQRRecord[] = [];
 
-/**
- * Removes placeholder compatibility helpers (no dummy attendance generation)
- */
-export function autoGenerateAttendanceSessionsForCourse(_course: any) {
-  // Deliberately no-op: Attendance classes are strictly backed by real schedule slots
-}
-
 export function removeAttendanceSessionsForCourse(_courseId: string) {
   // Deliberately no-op
 }

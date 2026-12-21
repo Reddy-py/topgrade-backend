@@ -50,9 +50,6 @@ export class ZellePaymentProvider implements PaymentProvider {
   }
 }
 
-export const stripeCardProvider = new StripeCardProvider();
-export const zellePaymentProvider = new ZellePaymentProvider();
-
 /**
  * Returns available payment methods based on institute settings and environment readiness.
  * If neither is enabled/configured, returns an empty array.
