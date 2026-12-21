@@ -3,8 +3,9 @@ import type { Request, Response } from "express";
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification, sendClassScheduleEmail } from "../services/notificationService.js";
 import { sendScheduleClassEvent, sendScheduleRegistrationConfirmationEmail } from "../services/eventEmailService.js";
-import { ScheduleDataService, getSlotDurationMinutes } from "../services/scheduleDataService.js";
+import { ScheduleDataService, getSlotDurationMinutes, computeEndTime } from "../services/scheduleDataService.js";
 import { ScheduleSlotService } from "../services/scheduleSlotService.js";
+import { getNextDayOfWeekDateStr } from "../services/instituteTime.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { getAccessScope, allowsStudent, allowsTeacher, scopeSchedules, scopeStudentIds } from "../services/accessScope.js";
 import { listOpenSlots, claimSlot, releaseSlot } from "../services/slotClaimService.js";
@@ -12,6 +13,63 @@ import { getAcceptedCourseIdsForStudent } from "../services/courseRegistrationSe
 import { getBalances } from "../services/tokenService.js";
 
 const router = Router();
+
+/**
+ * Shared Email Rule #6 dispatcher (Teacher + Parent(s) + Student + Admin; skips missing emails cleanly)
+ */
+async function dispatchScheduleBookingConfirmation(params: {
+  bookingId: string;
+  studentId: string;
+  slotRow?: any;
+  slotId?: string;
+  remainingBalance?: number;
+}) {
+  try {
+    let slotRow = params.slotRow;
+    if (!slotRow && params.slotId) {
+      const { data } = await supabaseAdmin.from("schedules").select("*").eq("id", params.slotId).maybeSingle();
+      slotRow = data;
+    }
+    if (!slotRow) return;
+
+    const { data: stuRow } = await supabaseAdmin
+      .from("students")
+      .select("id, name, email, parent_emails")
+      .eq("id", String(params.studentId))
+      .maybeSingle();
+
+    let teacherEmail = slotRow.teacher_email || "";
+    let teacherName = slotRow.teacher_name || "Assigned Teacher";
+    if (!teacherEmail && slotRow.teacher_id) {
+      const { data: tchRow } = await supabaseAdmin
+        .from("teachers")
+        .select("name, email")
+        .eq("id", slotRow.teacher_id)
+        .maybeSingle();
+      if (tchRow) {
+        teacherEmail = tchRow.email || "";
+        teacherName = tchRow.name || teacherName;
+      }
+    }
+
+    await sendScheduleRegistrationConfirmationEmail({
+      enrollmentId: params.bookingId,
+      studentName: stuRow?.name || "Student",
+      ...(stuRow?.email ? { studentEmail: stuRow.email } : {}),
+      parentEmails: Array.isArray(stuRow?.parent_emails) ? stuRow.parent_emails : [],
+      teacherName,
+      ...(teacherEmail ? { teacherEmail } : {}),
+      courseName: slotRow.course_name || "Class",
+      dayOfWeek: slotRow.day_of_week || "",
+      timeSlot: slotRow.time_slot || `${slotRow.start_time || ""} - ${slotRow.end_time || ""}`,
+      room: slotRow.room || slotRow.notes || "Room 101",
+      durationHours: Number(slotRow.duration_hours || 1),
+      remainingBalance: Number(params.remainingBalance ?? 0)
+    });
+  } catch {
+    // Non-blocking notification
+  }
+}
 
 // In-memory reschedule tracking state fallback
 let inMemoryReschedules: Record<string, { count: number; lastSessionTime?: string }> = {};
@@ -544,45 +602,12 @@ router.post("/book", async (req, res): Promise<any> => {
     const result = await ScheduleSlotService.bookSlot(String(student_id), String(slot_id));
 
     // Email Rule #6: Teacher + Parent(s) + Student + Admin (skip missing cleanly + log)
-    try {
-      const [{ data: stuRow }, { data: slotRow }] = await Promise.all([
-        supabaseAdmin.from("students").select("id, name, email, parent_emails").eq("id", String(student_id)).maybeSingle(),
-        supabaseAdmin.from("schedules").select("*").eq("id", String(slot_id)).maybeSingle()
-      ]);
-
-      let teacherEmail = slotRow?.teacher_email || "";
-      let teacherName = slotRow?.teacher_name || "Assigned Teacher";
-      if (!teacherEmail && slotRow?.teacher_id) {
-        const { data: tchRow } = await supabaseAdmin
-          .from("teachers")
-          .select("name, email")
-          .eq("id", slotRow.teacher_id)
-          .maybeSingle();
-        if (tchRow) {
-          teacherEmail = tchRow.email || "";
-          teacherName = tchRow.name || teacherName;
-        }
-      }
-
-      if (slotRow) {
-        void sendScheduleRegistrationConfirmationEmail({
-          enrollmentId: result.bookingId,
-          studentName: stuRow?.name || "Student",
-          ...(stuRow?.email ? { studentEmail: stuRow.email } : {}),
-          parentEmails: Array.isArray(stuRow?.parent_emails) ? stuRow.parent_emails : [],
-          teacherName,
-          ...(teacherEmail ? { teacherEmail } : {}),
-          courseName: slotRow.course_name || "Class",
-          dayOfWeek: slotRow.day_of_week || "",
-          timeSlot: slotRow.time_slot || `${slotRow.start_time || ""} - ${slotRow.end_time || ""}`,
-          room: slotRow.notes || "Room 101",
-          durationHours: Number(slotRow.duration_hours || 1),
-          remainingBalance: result.balance
-        }).catch(() => undefined);
-      }
-    } catch {
-      // Non-blocking notification
-    }
+    void dispatchScheduleBookingConfirmation({
+      bookingId: result.bookingId,
+      studentId: String(student_id),
+      slotId: String(slot_id),
+      remainingBalance: result.balance
+    });
 
     return res.status(200).json({
       success: true,
@@ -781,7 +806,7 @@ router.post("/assign-student", async (req: Request, res: Response): Promise<any>
 });
 
 // 8a-2. Enroll multiple students in a class slot with capacity & collision checks
-router.post(["/:id/enroll-students", "/enroll-students"], async (req: Request, res: Response): Promise<any> => {
+export const enrollStudentsHandler = async (req: Request, res: Response): Promise<any> => {
   try {
     const rawId = req.params.id && req.params.id !== "enroll-students"
       ? req.params.id
@@ -799,6 +824,17 @@ router.post(["/:id/enroll-students", "/enroll-students"], async (req: Request, r
     }
 
     const result = await ScheduleDataService.enrollStudentsInSlot(id, student_ids);
+
+    // Fire Email #6 identically to /api/schedules/book for each newly enrolled student
+    for (const enrolled of result.newlyEnrolled || []) {
+      void dispatchScheduleBookingConfirmation({
+        bookingId: enrolled.bookingId,
+        studentId: enrolled.studentId,
+        slotRow: result.slot,
+        remainingBalance: enrolled.remainingBalance
+      });
+    }
+
     return res.status(200).json({
       success: true,
       message: `Enrolled student(s) successfully. Class cohort count is now ${result.enrolledCount}.`,
@@ -816,7 +852,9 @@ router.post(["/:id/enroll-students", "/enroll-students"], async (req: Request, r
       message: err.message
     });
   }
-});
+};
+
+router.post(["/:id/enroll-students", "/enroll-students"], enrollStudentsHandler);
 
 // 8b. Unassign a student from a specific schedule slot
 router.post("/unassign-student", async (req: Request, res: Response): Promise<any> => {
@@ -873,87 +911,136 @@ router.post("/sync-student-slots", async (req: Request, res: Response): Promise<
   }
 });
 
-// 1. Endpoint to allocate a new class with active conflict checks
-router.post("/allocate", async (req, res): Promise<any> => {
-  const { 
-    student_id, 
-    course_id, 
-    teacher_id, 
-    branch, 
-    classroom, 
-    day_of_week, 
-    time_slot, 
-    duration_minutes, 
-    start_date, 
-    end_date 
-  } = req.body;
+// 1. Endpoint to allocate a new class via canonical ScheduleSlotService collision guard & slot.created event
+export const allocateScheduleHandler = async (req: Request, res: Response): Promise<any> => {
+  const {
+    student_id,
+    course_id,
+    course_name,
+    teacher_id,
+    teacher_name,
+    branch,
+    location,
+    classroom,
+    room,
+    day_of_week,
+    time_slot,
+    start_time: bodyStartTime,
+    end_time: bodyEndTime,
+    duration_minutes,
+    duration_hours,
+    start_date,
+    date_cst,
+    max_capacity,
+    open_for_teachers,
+    notes
+  } = req.body || {};
 
   try {
-    // 1. Conflict Check: Is the Teacher already booked at this exact time and day?
-    const { data: teacherConflict } = await supabaseAdmin
-      .from("schedules")
-      .select("id")
-      .eq("teacher_id", teacher_id)
-      .eq("day_of_week", day_of_week)
-      .eq("time_slot", time_slot)
-      .limit(1);
+    const startTime = String(bodyStartTime || (time_slot ? String(time_slot).split("-")[0]?.trim() : "") || "").trim();
+    const rawHours = duration_hours ? Number(duration_hours) : (duration_minutes ? Number(duration_minutes) / 60 : 0);
+    const endTime = String(
+      bodyEndTime ||
+      (time_slot && String(time_slot).includes("-") ? String(time_slot).split("-")[1]?.trim() : "") ||
+      (startTime && rawHours > 0 ? computeEndTime(startTime, rawHours) : "")
+    ).trim();
 
-    if (teacherConflict && teacherConflict.length > 0) {
-      return res.status(400).json({ 
-        success: false, 
-        error: "Scheduling Conflict: The assigned Teacher is already booked for another course session during this slot." 
+    if ((!course_id && !course_name) || !day_of_week || !startTime || !endTime) {
+      return res.status(400).json({
+        success: false,
+        error: "Missing required fields: course_id/course_name, day_of_week, and start/end time or time_slot are required."
       });
     }
 
-    // 2. Conflict Check: Is the physical Classroom already occupied at this branch?
-    const { data: roomConflict } = await supabaseAdmin
-      .from("schedules")
-      .select("id")
-      .eq("branch", branch)
-      .eq("classroom", classroom)
-      .eq("day_of_week", day_of_week)
-      .eq("time_slot", time_slot)
-      .limit(1);
-
-    if (roomConflict && roomConflict.length > 0) {
-      return res.status(400).json({ 
-        success: false, 
-        error: "Scheduling Conflict: The designated classroom space is already occupied by another class session." 
+    const durationMins = getSlotDurationMinutes(startTime, endTime);
+    const durHours = rawHours > 0 ? rawHours : durationMins / 60;
+    if (![1, 2, 3, 4].includes(durHours)) {
+      return res.status(400).json({
+        success: false,
+        error: `Class length must be a whole number of hours from 1 to 4 (received ${durHours} hours).`
       });
     }
 
-    // 3. Conflict Check: Is the Student already busy elsewhere?
-    const { data: studentConflict } = await supabaseAdmin
-      .from("schedules")
-      .select("id")
-      .eq("student_id", student_id)
-      .eq("day_of_week", day_of_week)
-      .eq("time_slot", time_slot)
-      .limit(1);
+    const roomName = String(classroom || room || "Room 101").trim();
+    const locationName = String(branch || location || "Main Academic Center").trim();
+    const isOpen = open_for_teachers === true || !teacher_id;
 
-    if (studentConflict && studentConflict.length > 0) {
-      return res.status(400).json({ 
-        success: false, 
-        error: "Scheduling Conflict: This student is already assigned to a different course schedule during this time." 
+    // 1. Canonical overlap & availability collision check (teacher, room, student)
+    const conflict = await ScheduleDataService.checkCollisions({
+      day_of_week: String(day_of_week),
+      start_time: startTime,
+      end_time: endTime,
+      teacher_id: isOpen ? "" : String(teacher_id),
+      room: roomName,
+      student_ids: student_id ? [String(student_id)] : []
+    });
+
+    if (conflict.hasConflict) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        error: conflict.error,
+        message: conflict.error
       });
     }
 
-    // Clear verification check -> Insert structural event allocation row
-    const { data: newSchedule, error: insertError } = await supabaseAdmin
-      .from("schedules")
-      .insert([
-        { student_id, course_id, teacher_id, branch, classroom, day_of_week, time_slot, duration_minutes, start_date, end_date }
-      ])
-      .select();
+    // 2. Create canonical public.schedules slot (runs ScheduleSlotService collision guard + emits slot.created domain event)
+    const resolvedDateCst =
+      (date_cst && /^\d{4}-\d{2}-\d{2}$/.test(String(date_cst)) && String(date_cst)) ||
+      (start_date && /^\d{4}-\d{2}-\d{2}$/.test(String(start_date)) && String(start_date)) ||
+      getNextDayOfWeekDateStr(String(day_of_week));
 
-    if (insertError) throw insertError;
+    const createdSlot = await ScheduleSlotService.createSlot({
+      course_id: String(course_id || ""),
+      ...(course_name ? { course_name: String(course_name) } : {}),
+      ...(isOpen ? { open_for_teachers: true } : { teacher_id: String(teacher_id), ...(teacher_name ? { teacher_name: String(teacher_name) } : {}) }),
+      date_cst: resolvedDateCst,
+      start_time_cst: startTime,
+      duration_hours: durHours,
+      max_students: max_capacity ? Number(max_capacity) : 15,
+      max_capacity: max_capacity ? Number(max_capacity) : 15,
+      room: roomName,
+      location: locationName,
+      notes: String(notes || roomName)
+    });
 
-    res.status(201).json({ success: true, data: newSchedule[0] });
+    // 3. If a student_id was included, book atomically via ScheduleSlotService & dispatch Email #6
+    let bookingResult: any = null;
+    if (student_id) {
+      try {
+        bookingResult = await ScheduleSlotService.bookSlot(String(student_id), createdSlot.id);
+        void dispatchScheduleBookingConfirmation({
+          bookingId: bookingResult.bookingId,
+          studentId: String(student_id),
+          slotRow: createdSlot,
+          remainingBalance: bookingResult.balance
+        });
+      } catch (bookErr: any) {
+        await supabaseAdmin.from("schedules").delete().eq("id", createdSlot.id).then(() => undefined, () => undefined);
+        return res.status(400).json({
+          success: false,
+          error: bookErr?.message || "Student could not be enrolled in allocated slot."
+        });
+      }
+    }
 
+    return res.status(201).json({
+      success: true,
+      data: createdSlot,
+      ...(bookingResult ? { booking: bookingResult } : {})
+    });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error.message });
+    const isCollision = error?.message?.toLowerCase().includes("collision") || error?.message?.toLowerCase().includes("conflict");
+    const isBadRequest = isCollision || error?.message?.toLowerCase().includes("duration") || error?.message?.toLowerCase().includes("archived");
+    return res.status(isCollision ? 409 : (isBadRequest ? 400 : 500)).json({
+      success: false,
+      ...(isCollision ? { conflict: true } : {}),
+      error: error.message
+    });
   }
-});
+};
+
+router.post("/allocate", allocateScheduleHandler);
 
 // 2. ATTENDANCE & RESCHEDULE STATE MACHINE (POST /api/schedules/reschedule)
 router.post("/reschedule", async (req, res): Promise<any> => {

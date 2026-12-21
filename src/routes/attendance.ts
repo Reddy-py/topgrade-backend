@@ -6,7 +6,7 @@ import { SessionAttendanceService, classSessionQrStore, type ClassSessionQRRecor
 import { inMemoryStudentStore } from "../services/studentService.js";
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification, sendDailyAttendanceRollCallEmail, sendMonthlyAttendanceSummaryEmail, sendCompletedClassAttendanceReportEmail } from "../services/notificationService.js";
-import { findStudent, isUuid } from "../services/tokenService.js";
+import { findStudent, findCourse, isUuid } from "../services/tokenService.js";
 import { ScheduleDataService } from "../services/scheduleDataService.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { getAccessScope, allowsStudent, scopeSessions, slotBelongsToTeacher } from "../services/accessScope.js";
@@ -14,6 +14,67 @@ import { isRealEmail } from "../constants/domains.js";
 import { ScheduleSlotService } from "../services/scheduleSlotService.js";
 
 const router = express.Router();
+
+/**
+ * Shared attendance notice & history helper used across /mark, /mark-batch, and /daily-rollcall
+ * so per-course percentage, student history, and Email #8 (ATTENDANCE_DAILY -> Admin Digest) stay identical.
+ */
+async function recordAndNotifyAttendanceMark(params: {
+  attendanceId?: string;
+  studentKey: string;
+  studentName: string;
+  courseId?: string;
+  courseName: string;
+  scheduleId?: string;
+  date: string;
+  status: string;
+  remarks?: string;
+  noticeRemarks?: string;
+  markedBy: string;
+}) {
+  const stats = await statsFor(params.studentKey, {
+    ...(params.courseId ? { courseId: params.courseId } : {}),
+    courseName: params.courseName
+  });
+
+  ScheduleDataService.appendHistoryItem({
+    student_id: params.studentKey,
+    student_name: params.studentName,
+    event_type: "ATTENDANCE_RECORD",
+    title: `Daily Attendance: ${params.status}`,
+    description: `Marked ${params.status} for '${params.courseName}' on ${params.date}. Marked by: ${params.markedBy}.${params.remarks ? ` Note: ${params.remarks}` : ""}`,
+    metadata: {
+      ...(params.attendanceId ? { attendance_id: params.attendanceId } : {}),
+      ...(params.scheduleId ? { schedule_id: params.scheduleId } : {}),
+      date: params.date,
+      status: params.status,
+      course_name: params.courseName,
+      marked_by: params.markedBy,
+      remarks: params.remarks || "",
+      attendance_percentage: stats.attendancePercentage
+    },
+    actor: params.markedBy
+  });
+
+  const student = await findStudent(params.studentKey);
+  const studentRawEmail = student?.email || "";
+  const parentRawEmails = Array.from(new Set(student?.parentEmails || []));
+
+  await sendDailyAttendanceRollCallEmail({
+    studentEmail: studentRawEmail,
+    parentEmails: parentRawEmails,
+    parentEmail: parentRawEmails[0] || "",
+    studentName: params.studentName,
+    courseName: params.courseName,
+    date: params.date,
+    status: params.status,
+    remarks: params.noticeRemarks !== undefined ? params.noticeRemarks : (params.remarks || ""),
+    attendancePercentage: stats.attendancePercentage,
+    markedBy: params.markedBy
+  }).catch(err => console.warn("Roll-call email warning:", err));
+
+  return { stats, student };
+}
 
 // ==============================================================
 // UNIFIED TOKEN ARCHITECTURE: SCHEDULE-DRIVEN ATTENDANCE (STEP 8)
@@ -40,7 +101,7 @@ router.get("/slots", async (req, res): Promise<any> => {
  * POST /api/attendance/mark
  * Marks student attendance with strict net-zero token rules.
  */
-router.post("/mark", async (req, res): Promise<any> => {
+export const markAttendanceHandler = async (req: express.Request, res: express.Response): Promise<any> => {
   try {
     const { attendanceId, status, remarks } = req.body || {};
     if (!attendanceId) {
@@ -55,6 +116,7 @@ router.post("/mark", async (req, res): Promise<any> => {
 
     const authUser = (req as AuthenticatedRequest).user;
     const markedBy = authUser?.id;
+    const markedByName = (authUser?.metadata as any)?.full_name || authUser?.email || "Faculty";
 
     const result = await ScheduleSlotService.markAttendance(
       attendanceId,
@@ -62,6 +124,19 @@ router.post("/mark", async (req, res): Promise<any> => {
       markedBy,
       remarks
     );
+
+    await recordAndNotifyAttendanceMark({
+      attendanceId,
+      studentKey: result.studentId,
+      studentName: result.studentName,
+      courseId: result.courseId,
+      courseName: result.courseName,
+      ...(result.scheduleId ? { scheduleId: result.scheduleId } : {}),
+      date: result.date,
+      status: String(status).toUpperCase(),
+      remarks: remarks || result.remarks || "",
+      markedBy: markedByName
+    });
 
     return res.json({
       success: true,
@@ -71,7 +146,9 @@ router.post("/mark", async (req, res): Promise<any> => {
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
   }
-});
+};
+
+router.post("/mark", markAttendanceHandler);
 
 /**
  * GET /api/attendance/weekly-rate
@@ -228,43 +305,22 @@ router.post("/daily-rollcall", async (req, res): Promise<any> => {
         else if (status === "ABSENT") absentCount++;
         else excusedCount++;
 
-        const stats = await statsFor(saved.record.studentId, {
-          courseId: slot.course_id,
-          courseName
-        });
-        const studentName = saved.record.studentName;
-
-        // Student history ledger
-        ScheduleDataService.appendHistoryItem({
-          student_id: saved.record.studentId,
-          student_name: studentName,
-          event_type: "ATTENDANCE_RECORD",
-          title: `Daily Attendance: ${status}`,
-          description: `Marked ${status} for '${courseName}' on ${rollDate}. Marked by: ${recordedBy}.${remarks ? ` Note: ${remarks}` : ""}`,
-          metadata: { attendance_id: saved.record.id, schedule_id: scheduleId, date: rollDate, status, course_name: courseName, marked_by: recordedBy, remarks, attendance_percentage: stats.attendancePercentage },
-          actor: recordedBy
-        });
-
-        // Automatic notification to BOTH student AND all parent emails when marked Present or Absent
-        // Always invoke so missing recipients are silently skipped and logged in email_log
-        const student = await findStudent(studentKey);
-        const studentRawEmail = student?.email || "";
-        const parentRawEmails = Array.from(new Set(student?.parentEmails || []));
-
         const isCorrection = !saved.created;
         const noticeRemarks = isCorrection ? `[Corrected] ${remarks || ""}`.trim() : remarks;
-        sendDailyAttendanceRollCallEmail({
-          studentEmail: studentRawEmail,
-          parentEmails: parentRawEmails,
-          parentEmail: parentRawEmails[0] || "",
-          studentName,
+        const { stats, student } = await recordAndNotifyAttendanceMark({
+          attendanceId: saved.record.id,
+          studentKey: saved.record.studentId,
+          studentName: saved.record.studentName,
+          courseId: slot.course_id,
           courseName,
+          scheduleId,
           date: rollDate,
           status,
-          remarks: noticeRemarks,
-          attendancePercentage: stats.attendancePercentage,
+          remarks,
+          noticeRemarks,
           markedBy: recordedBy
-        }).catch(err => console.warn("Roll-call email warning:", err));
+        });
+        const studentName = saved.record.studentName;
 
         processedRecords.push({
           studentId: saved.record.studentId,
@@ -479,7 +535,7 @@ router.post("/scan-qr", async (req, res) => {
 });
 
 // 4. TEACHER BATCH ATTENDANCE MARKING (POST /api/attendance/mark-batch)
-router.post("/mark-batch", async (req, res) => {
+export const markBatchAttendanceHandler = async (req: express.Request, res: express.Response): Promise<any> => {
   try {
     const { courseId, date, entries } = req.body;
 
@@ -496,11 +552,47 @@ router.post("/mark-batch", async (req, res) => {
     if (notYours) {
       return res.status(403).json({ success: false, message: "One of these students is not in your classes." });
     }
+    const batchDate = String(date || instituteNow().dateStr).slice(0, 10);
+    const markedByName = (authUser.metadata as any)?.full_name || authUser.email || "Teacher";
     const result = await AttendanceService.markBatchAttendance({
       courseId,
-      date: date || instituteNow().dateStr,
+      date: batchDate,
       entries
-    }, { id: authUser.id, name: (authUser.metadata as any)?.full_name || authUser.email || "Teacher" });
+    }, { id: authUser.id, name: markedByName });
+
+    const courseObj = await findCourse(courseId);
+    const resolvedCourseName = courseObj?.name || result.records[0]?.courseName || "Course";
+
+    for (const rec of result.records) {
+      await recordAndNotifyAttendanceMark({
+        attendanceId: rec.id,
+        studentKey: rec.studentId,
+        studentName: rec.studentName,
+        courseId: rec.courseId || courseId,
+        courseName: rec.courseName || resolvedCourseName,
+        ...(rec.scheduleId ? { scheduleId: rec.scheduleId } : {}),
+        date: rec.date || batchDate,
+        status: rec.status,
+        ...(rec.notes ? { remarks: rec.notes } : {}),
+        markedBy: markedByName
+      });
+    }
+
+    if (result.records.length > 0) {
+      const teacherEmail = authUser.role === "TEACHER" && authUser.email && isRealEmail(authUser.email) ? authUser.email : null;
+      await sendCompletedClassAttendanceReportEmail({
+        courseName: resolvedCourseName,
+        date: batchDate,
+        teacherName: markedByName,
+        teacherEmail,
+        entries: result.records.map(r => ({
+          studentName: r.studentName,
+          studentCode: r.studentCode,
+          status: r.status,
+          ...(r.notes ? { remarks: r.notes } : {})
+        }))
+      }).catch(err => console.warn("Batch class report email warning:", err));
+    }
 
     res.status(200).json({
       success: true,
@@ -514,7 +606,9 @@ router.post("/mark-batch", async (req, res) => {
       error: err.message
     });
   }
-});
+};
+
+router.post("/mark-batch", markBatchAttendanceHandler);
 
 // 5. STUDENT ATTENDANCE STATS & LOW ATTENDANCE ANALYTICS (GET /api/attendance/student-stats/:studentId)
 router.get("/student-stats/:studentId", async (req, res) => {

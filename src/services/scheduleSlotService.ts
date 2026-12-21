@@ -193,6 +193,33 @@ export function getNextSessionOccurrenceUtc(
   };
 }
 
+function parseSlotTimeMinutes(timeStr: string): number {
+  const clean = String(timeStr || "").trim().toUpperCase();
+  const ampm = clean.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
+  if (ampm && ampm[1] && ampm[2] && ampm[3]) {
+    let h = parseInt(ampm[1], 10);
+    const m = parseInt(ampm[2], 10);
+    if (ampm[3] === "PM" && h < 12) h += 12;
+    if (ampm[3] === "AM" && h === 12) h = 0;
+    return h * 60 + m;
+  }
+  const m24 = clean.match(/^(\d{1,2}):(\d{2})$/);
+  if (m24 && m24[1] && m24[2]) {
+    return parseInt(m24[1], 10) * 60 + parseInt(m24[2], 10);
+  }
+  return 0;
+}
+
+function doSlotWindowsOverlap(startA: string, endA: string, startB: string, endB: string): boolean {
+  const sA = parseSlotTimeMinutes(startA);
+  let eA = parseSlotTimeMinutes(endA);
+  const sB = parseSlotTimeMinutes(startB);
+  let eB = parseSlotTimeMinutes(endB);
+  if (eA <= sA) eA += 60;
+  if (eB <= sB) eB += 60;
+  return Math.max(sA, sB) < Math.min(eA, eB);
+}
+
 function getSlotStartTimeStr(slot: any): string {
   if (slot?.start_time) return String(slot.start_time);
   if (slot?.start_at) {
@@ -537,6 +564,39 @@ export class ScheduleSlotService {
     const startParts = utcToCstParts(startUtc);
     const endParts = utcToCstParts(endUtc);
     const maxStudents = Math.max(1, payload.max_capacity || payload.max_students || 15);
+    const roomLabel = (payload.room || payload.notes || "Room 101").trim();
+
+    // Application-level collision guard (teacher + room time-window overlap) in addition to DB constraints
+    try {
+      const { data: activeRows } = await supabaseAdmin
+        .from("schedules")
+        .select("id, course_name, teacher_id, teacher_name, room, notes, day_of_week, start_time, end_time, start_at, end_at, is_active, status")
+        .eq("is_active", true)
+        .neq("status", "cancelled");
+
+      for (const existing of activeRows || []) {
+        if (existing.is_active === false || existing.status === "cancelled") continue;
+        const exDay = String(existing.day_of_week || (existing.start_at ? utcToCstParts(new Date(existing.start_at)).dayOfWeek : "")).trim().toLowerCase();
+        if (exDay !== startParts.dayOfWeek.toLowerCase()) continue;
+
+        const exStart = existing.start_time || (existing.start_at ? utcToCstParts(new Date(existing.start_at)).timeStr : "");
+        const exEnd = existing.end_time || (existing.end_at ? utcToCstParts(new Date(existing.end_at)).timeStr : "");
+        if (!exStart || !exEnd || !doSlotWindowsOverlap(startParts.timeStr, endParts.timeStr, exStart, exEnd)) continue;
+
+        if (!isOpen && effectiveTeacherId && existing.teacher_id === effectiveTeacherId) {
+          throw new Error(`Teacher Collision: ${existing.teacher_name || teacherName} is already scheduled for '${existing.course_name || "another class"}' on ${startParts.dayOfWeek} (${exStart} - ${exEnd}).`);
+        }
+        const exRoom = String(existing.room || existing.notes || "").trim().toLowerCase();
+        if (roomLabel && exRoom && exRoom === roomLabel.toLowerCase()) {
+          throw new Error(`Room Collision: ${roomLabel} is already booked for '${existing.course_name || "another class"}' on ${startParts.dayOfWeek} (${exStart} - ${exEnd}).`);
+        }
+      }
+    } catch (colErr: any) {
+      if (colErr?.message?.includes("Collision")) {
+        throw colErr;
+      }
+    }
+
     const slotId = await generateSequentialCode(
       "schedules",
       "id",
@@ -1352,12 +1412,13 @@ export class ScheduleSlotService {
     if (attErr || !att) throw new Error("Attendance record not found.");
 
     const prevStatus = att.status;
+    const markedAtIso = new Date().toISOString();
 
     await supabaseAdmin
       .from("attendance")
       .update({
         status,
-        marked_at: new Date().toISOString(),
+        marked_at: markedAtIso,
         remarks: remarks || null
       })
       .eq("id", attendanceId);
@@ -1376,10 +1437,20 @@ export class ScheduleSlotService {
       }
     });
 
+    const resolvedSchedule = Array.isArray(att.schedules) ? att.schedules[0] : att.schedules;
     return {
       success: true,
       status,
-      tokensAffected: 0
+      tokensAffected: 0,
+      attendanceId,
+      studentId: String(att.student_id || ""),
+      studentName: String(att.student_name || "Student"),
+      courseId: String(att.course_id || resolvedSchedule?.course_id || ""),
+      courseName: String(att.course_name || resolvedSchedule?.course_name || att.class_name || "Class"),
+      scheduleId: att.schedule_id ? String(att.schedule_id) : undefined,
+      date: String(att.date || utcToCstParts(new Date()).cstDate).slice(0, 10),
+      remarks: remarks || att.remarks || "",
+      markedAt: markedAtIso
     };
   }
 

@@ -562,14 +562,26 @@ export class TimedEmailScheduler {
       ? `<ul>${newStudents.map((s: any) => `<li><strong>${escapeHtml(s.name)}</strong> (${escapeHtml(s.student_id_code || "N/A")}) &mdash; ${escapeHtml(s.program || "General")}</li>`).join("")}</ul>`
       : "<p style='color:#64748b;'>No new student registrations in the last 24 hours.</p>";
 
-    // 2. Daily Attendance Marks (ALL Present + Absent from canonical attendance table)
-    const { data: dailyAttendanceRows } = await supabaseAdmin
-      .from("attendance")
-      .select("*, students(name), schedules(course_name)")
-      .gte("created_at", yesterdayIso)
-      .order("created_at", { ascending: false });
+    // 2. Daily Attendance Marks (ALL Present + Absent from canonical attendance table, both newly created & updated marks)
+    const [{ data: dailyAttendanceRows }, { data: recentlyMarkedRows }] = await Promise.all([
+      supabaseAdmin
+        .from("attendance")
+        .select("*, students(name), schedules(course_name)")
+        .gte("created_at", yesterdayIso)
+        .order("created_at", { ascending: false }),
+      supabaseAdmin
+        .from("attendance")
+        .select("*, students(name), schedules(course_name)")
+        .gte("marked_at", yesterdayIso)
+        .order("marked_at", { ascending: false })
+    ]);
 
-    const attList = (dailyAttendanceRows || []) as any[];
+    const attById = new Map<string, any>();
+    for (const row of [...(dailyAttendanceRows || []), ...(recentlyMarkedRows || [])]) {
+      const k = String(row.id || `${row.student_id}-${row.date}-${row.course_name}`);
+      if (!attById.has(k)) attById.set(k, row);
+    }
+    const attList = Array.from(attById.values());
     const presentMarks = attList.filter(a => ["PRESENT", "LATE"].includes(String(a.status || "").toUpperCase()));
     const absentMarks = attList.filter(a => String(a.status || "").toUpperCase() === "ABSENT");
 

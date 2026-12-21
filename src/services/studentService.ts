@@ -1841,13 +1841,29 @@ export async function deleteStudentService(
 
 /**
  * Service method to toggle student ACTIVE / INACTIVE status.
+ * Fires STUDENT_UPDATED email to student/parents/admin and emits student.updated domain event.
  */
 export async function toggleStudentStatusService(id: string, newStatus?: string): Promise<StudentDossier> {
-  const index = inMemoryStudentStore.findIndex(s => s.id === id || s.studentCode === id);
-  const current = inMemoryStudentStore[index];
+  let index = inMemoryStudentStore.findIndex(s => s.id === id || s.studentCode === id);
+  let current = index !== -1 ? inMemoryStudentStore[index] : null;
+  if (!current) {
+    current = await resolveStudent(id);
+    if (current) {
+      inMemoryStudentStore.push({ ...current });
+      index = inMemoryStudentStore.length - 1;
+    }
+  }
   if (index === -1 || !current) {
     throw new Error(`Student with ID '${id}' not found.`);
   }
+
+  const beforeSnapshot: StudentDossier = {
+    ...current,
+    studentEmails: [...(current.studentEmails || [])],
+    parentEmails: [...(current.parentEmails || [])],
+    studentPhones: [...(current.studentPhones || [])],
+    parentPhones: [...(current.parentPhones || [])],
+  };
 
   let targetStatus = newStatus;
   if (!targetStatus) {
@@ -1857,8 +1873,33 @@ export async function toggleStudentStatusService(id: string, newStatus?: string)
   }
 
   const toggled: StudentDossier = { ...current, status: targetStatus, updatedAt: new Date().toISOString() };
+  try {
+    const isUuidVal = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(String(toggled.id || id));
+    const q = isUuidVal
+      ? supabaseAdmin.from("students").update({ status: targetStatus, updated_at: toggled.updatedAt }).eq("id", toggled.id || id)
+      : supabaseAdmin.from("students").update({ status: targetStatus, updated_at: toggled.updatedAt }).eq("student_id_code", toggled.studentCode || id);
+    await q;
+  } catch {
+    // fallback handled by persistDossier below
+  }
   await persistDossier(toggled, { status: targetStatus });
   inMemoryStudentStore[index] = toggled;
+
+  await sendStudentUpdatedEmail(beforeSnapshot, toggled).catch(err =>
+    console.warn("Notice sending status update email:", err?.message)
+  );
+
+  void recordDomainEvent({
+    type: "student.updated",
+    entity: "students",
+    entity_id: toggled.id || id,
+    payload: {
+      student_id: toggled.id || id,
+      student_code: toggled.studentCode,
+      name: toggled.fullName,
+      status: targetStatus
+    }
+  });
 
   return toggled;
 }

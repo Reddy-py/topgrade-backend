@@ -5,7 +5,13 @@ import { getPrimaryAdminEmail, getSmtpSenderEmail, isNonDeliverableAdminAlias } 
 import { courseMatchesStudentGrade } from "../utils/courseEligibility.js";
 import { statsFor } from "./attendanceRepo.js";
 import { markAttendance } from "./attendanceService.js";
-import { computeStudentProfileCompleteness, inMemoryStudentStore } from "./studentService.js";
+import {
+  computeStudentProfileCompleteness,
+  inMemoryStudentStore,
+  toggleStudentStatusService,
+  updateStudentService
+} from "./studentService.js";
+import { updateTeacherHandler } from "../routes/teachers.js";
 import {
   createFreeCourseRegistrationRequest,
   decideCourseRegistrationRequest,
@@ -18,6 +24,8 @@ import { sendStudentUpdatedEmail } from "./studentNotices.js";
 import { ScheduleSlotService } from "./scheduleSlotService.js";
 import { TimedEmailScheduler } from "./timedEmailScheduler.js";
 import { getCoursesHandler } from "../routes/courses.js";
+import { allocateScheduleHandler, enrollStudentsHandler } from "../routes/schedule.js";
+import { markAttendanceHandler, markBatchAttendanceHandler } from "../routes/attendance.js";
 
 function makeReqRes(query: Record<string, any> = {}, body: Record<string, any> = {}, user?: any) {
   let statusCode = 200;
@@ -705,5 +713,282 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     assert.equal(getCrsAllWallet()?.balance, 0, "Balance must never go negative");
     const pausedEnr = tables.student_enrollments!.find((e) => e.id === bookRes2.bookingId);
     assert.equal(pausedEnr.status, "PAUSED_NO_HOURS");
+  });
+
+  it("8. Reproduces E2E Student Edit, Status Toggle, Missing-Parent-Email Skip, and Teacher Edit Emails + Domain Events", async () => {
+    tables.email_log = [];
+    tables.domain_events = [];
+
+    // Ensure clean synthetic student with real student email AND real parent email
+    const stuEditId = "33333333-3333-4333-8333-333333333336";
+    tables.students!.push({
+      id: stuEditId,
+      student_id_code: "TGST099",
+      name: "Aiden Brooks",
+      email: "aiden.edit@example.org",
+      parent_emails: ["parent.edit@example.org"],
+      grade: "Grade 7",
+      school: "Lincoln Middle",
+      dob: "2013-09-12",
+      phone: "+1 555-311-0001",
+      address: "200 Oak Ave | School: Lincoln Middle",
+      nationality: "Grade: Grade 7",
+      status: "ACTIVE",
+      updated_at: new Date().toISOString()
+    });
+    inMemoryStudentStore.push({
+      id: stuEditId,
+      studentCode: "TGST099",
+      firstName: "Aiden",
+      lastName: "Brooks",
+      fullName: "Aiden Brooks",
+      email: "aiden.edit@example.org",
+      studentEmails: ["aiden.edit@example.org"],
+      parentEmails: ["parent.edit@example.org"],
+      grade: "Grade 7",
+      school: "Lincoln Middle",
+      dob: "2013-09-12",
+      primaryMobile: "+1 555-311-0001",
+      status: "ACTIVE"
+    });
+
+    // (a) Edit 1 field via updateStudentService -> triggers STUDENT_UPDATED to student + parent + admin & emits student.updated
+    await updateStudentService(stuEditId, { school: "Edison Preparatory" });
+
+    const stuEditLog = tables.email_log!.find((l) => l.kind === "STUDENT_UPDATED" && l.subject_key === stuEditId);
+    assert.ok(stuEditLog, "STUDENT_UPDATED email_log entry must be created");
+    assert.ok(stuEditLog.recipients.includes("aiden.edit@example.org"), "Student email must receive edit notification");
+    assert.ok(stuEditLog.recipients.includes("parent.edit@example.org"), "Parent email must receive edit notification");
+    assert.ok(stuEditLog.recipients.includes("tglbiz101@gmail.com"), "Admin email must receive edit notification");
+    const stuEditEvent = tables.domain_events!.find((ev) => ev.type === "student.updated" && ev.entity_id === stuEditId);
+    assert.ok(stuEditEvent, "student.updated domain_event must be recorded");
+
+    // (b) Status toggle path (toggleStudentStatusService) -> must ALSO fire STUDENT_UPDATED + domain event
+    tables.email_log = [];
+    await toggleStudentStatusService(stuEditId, "INACTIVE");
+    const statusLog = tables.email_log!.find((l) => l.kind === "STUDENT_UPDATED" && l.subject_key === stuEditId);
+    assert.ok(statusLog, "Status toggle must dispatch STUDENT_UPDATED email");
+    assert.ok(statusLog.recipients.includes("aiden.edit@example.org"));
+    assert.ok(statusLog.recipients.includes("parent.edit@example.org"));
+    assert.ok(statusLog.recipients.includes("tglbiz101@gmail.com"));
+
+    // (c) Student with NO parent email edits cleanly & logs skipped parent in skippedRecipients
+    tables.email_log = [];
+    const stuNoParentId = "44444444-4444-4444-8444-444444444446";
+    tables.students!.push({
+      id: stuNoParentId,
+      student_id_code: "TGST100",
+      name: "Noah Solo",
+      email: "noah.solo@example.org",
+      parent_emails: [],
+      grade: "Grade 8",
+      school: "East Academy",
+      dob: "2012-03-04",
+      status: "ACTIVE"
+    });
+    inMemoryStudentStore.push({
+      id: stuNoParentId,
+      studentCode: "TGST100",
+      firstName: "Noah",
+      lastName: "Solo",
+      fullName: "Noah Solo",
+      email: "noah.solo@example.org",
+      studentEmails: ["noah.solo@example.org"],
+      parentEmails: [],
+      grade: "Grade 8",
+      school: "East Academy",
+      dob: "2012-03-04",
+      status: "ACTIVE"
+    });
+
+    await updateStudentService(stuNoParentId, { school: "West Academy" });
+    const noParentLog = tables.email_log!.find((l) => l.kind === "STUDENT_UPDATED" && l.subject_key === stuNoParentId);
+    assert.ok(noParentLog, "Update must succeed and log email even with 0 parent emails");
+    assert.deepEqual(noParentLog.recipients, ["noah.solo@example.org", "tglbiz101@gmail.com"]);
+    assert.ok(
+      Array.isArray(noParentLog.metadata?.skippedRecipients) &&
+      noParentLog.metadata.skippedRecipients.some((s: any) => s.role === "PARENT" && /no real parent email/i.test(s.reason)),
+      "Missing parent email must be explicitly logged in skippedRecipients"
+    );
+
+    // (d) Teacher Edit via updateTeacherHandler -> fires TEACHER_UPDATED to Teacher + Admin & records teacher.updated
+    tables.email_log = [];
+    const { req: tReq, res: tRes, getStatus: tStatus } = makeReqRes(
+      {},
+      { specialization: "Quantum Computing & Python" },
+      { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" }
+    );
+    tReq.params = { id: "tch-1" };
+    await updateTeacherHandler(tReq, tRes);
+    assert.equal(tStatus(), 200);
+
+    const tchLog = tables.email_log!.find((l) => l.kind === "TEACHER_UPDATED" && l.subject_key === "tch-1");
+    assert.ok(tchLog, "TEACHER_UPDATED email_log entry must be created");
+    assert.ok(tchLog.recipients.includes("anita.teacher@example.org"), "Teacher email must receive profile update");
+    assert.ok(tchLog.recipients.includes("tglbiz101@gmail.com"), "Admin email must receive teacher update");
+    assert.ok(tables.domain_events!.some((ev) => ev.type === "teacher.updated" && ev.entity_id === "tch-1"));
+  });
+
+  it("9. Enforces collision guard + slot.created on /allocate, fires Email #6 on /enroll-students, and feeds ATTENDANCE_DAILY + digest on /mark & /mark-batch", async () => {
+    const rohanId = "11111111-1111-4111-8111-111111111116";
+    tables.email_log = [];
+    tables.domain_events = [];
+    tables.attendance = [];
+
+    // Ensure rohanId (Rohan Sharma) has accepted registration & wallet tokens for crs-g6 (Middle School Robotics)
+    const existingReg = tables.course_enrollment_requests!.find(
+      (r) => r.student_id === rohanId && r.course_id === "crs-g6"
+    );
+    if (!existingReg) {
+      tables.course_enrollment_requests!.push({
+        id: "creq-allocate-1",
+        student_id: rohanId,
+        course_id: "crs-g6",
+        status: "ACCEPTED",
+        requested_at: new Date().toISOString()
+      });
+    } else {
+      existingReg.status = "ACCEPTED";
+    }
+    const g6Wallet = tables.token_wallets!.find((w) => w.student_id === rohanId && w.course_id === "crs-g6");
+    if (g6Wallet) g6Wallet.balance = 10;
+    else tables.token_wallets!.push({ student_id: rohanId, course_id: "crs-g6", balance: 10 });
+
+    // 1a. POST /api/schedules/allocate valid slot -> HTTP 201 + slot.created domain_event
+    const allocOk = makeReqRes(
+      {},
+      {
+        course_id: "crs-g6",
+        course_name: "Middle School Robotics",
+        teacher_id: "tch-1",
+        teacher_name: "Anita Rao",
+        day_of_week: "Friday",
+        start_time: "01:00 PM",
+        end_time: "02:00 PM",
+        room: "Allocate-Room-301",
+        branch: "Main Campus",
+        max_capacity: 6
+      },
+      { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" }
+    );
+    await allocateScheduleHandler(allocOk.req, allocOk.res);
+    assert.equal(allocOk.getStatus(), 201, `Valid /allocate must return 201, got ${allocOk.getStatus()}: ${JSON.stringify(allocOk.getBody())}`);
+    const allocatedSlotId = allocOk.getBody().data.id;
+    assert.ok(allocatedSlotId);
+    assert.ok(
+      tables.domain_events!.some((ev) => ev.type === "slot.created" && ev.entity_id === allocatedSlotId),
+      "/allocate must emit slot.created domain event"
+    );
+
+    // 1b. Overlapping /allocate on same teacher/room (01:30 PM - 02:30 PM vs 01:00 PM - 02:00 PM) -> rejected 409
+    const allocOverlap = makeReqRes(
+      {},
+      {
+        course_id: "crs-g6",
+        course_name: "Middle School Robotics",
+        teacher_id: "tch-1",
+        teacher_name: "Anita Rao",
+        day_of_week: "Friday",
+        start_time: "01:30 PM",
+        end_time: "02:30 PM",
+        room: "Allocate-Room-301",
+        branch: "Main Campus"
+      },
+      { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" }
+    );
+    await allocateScheduleHandler(allocOverlap.req, allocOverlap.res);
+    assert.equal(allocOverlap.getStatus(), 409, "Overlapping /allocate must be rejected with HTTP 409 collision");
+    assert.equal(allocOverlap.getBody()?.conflict, true);
+
+    // 2. POST /api/schedules/:id/enroll-students fires Email #6 (SCHEDULE_REGISTRATION) identically to /book
+    const enrollReq = makeReqRes(
+      {},
+      { student_ids: [rohanId] },
+      { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" }
+    );
+    enrollReq.req.params = { id: allocatedSlotId };
+    await enrollStudentsHandler(enrollReq.req, enrollReq.res);
+    assert.equal(enrollReq.getStatus(), 200, `enroll-students failed: ${JSON.stringify(enrollReq.getBody())}`);
+
+    // Allow non-blocking dispatch promise microtasks to flush
+    await new Promise((r) => setTimeout(r, 25));
+    const enrollEmail = tables.email_log!.find((l) => l.kind === "SCHEDULE_REGISTRATION");
+    assert.ok(enrollEmail, "POST /:id/enroll-students must dispatch Email #6 (SCHEDULE_REGISTRATION)");
+    assert.ok(enrollEmail.recipients.includes("anita.teacher@example.org"));
+    assert.ok(enrollEmail.recipients.includes("rohan.stu@example.org"));
+    assert.ok(enrollEmail.recipients.includes("parent.sharma@example.org"));
+    assert.ok(enrollEmail.recipients.includes("tglbiz101@gmail.com"));
+
+    // 3a. POST /api/attendance/mark on a pre-existing scheduled row feeds ATTENDANCE_DAILY + Admin Daily Digest
+    const oldCreatedIso = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString();
+    tables.attendance!.push({
+      id: "att-slot-precreated-1",
+      student_id: rohanId,
+      student_name: "Rohan Sharma",
+      course_id: "crs-g6",
+      course_name: "Middle School Robotics",
+      schedule_id: allocatedSlotId,
+      class_key: allocatedSlotId.toLowerCase(),
+      status: "scheduled",
+      date: "2026-12-21",
+      created_at: oldCreatedIso
+    });
+
+    const markReq = makeReqRes(
+      {},
+      { attendanceId: "att-slot-precreated-1", status: "present", remarks: "Marked via /mark" },
+      { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com", metadata: { full_name: "System Admin" } }
+    );
+    await markAttendanceHandler(markReq.req, markReq.res);
+    assert.equal(markReq.getStatus(), 200);
+
+    // 3b. POST /api/attendance/mark-batch logs ATTENDANCE_DAILY + Teacher report (no live admin email)
+    const batchReq = makeReqRes(
+      {},
+      {
+        courseId: "crs-g6",
+        date: "2026-12-22",
+        entries: [{ studentId: rohanId, status: "ABSENT", notes: "Marked via /mark-batch" }]
+      },
+      { id: "tch-user-1", role: "TEACHER", email: "anita.teacher@example.org", metadata: { full_name: "Anita Rao" } }
+    );
+    await markBatchAttendanceHandler(batchReq.req, batchReq.res);
+    assert.equal(batchReq.getStatus(), 200, `mark-batch failed: ${JSON.stringify(batchReq.getBody())}`);
+
+    const attDailyLogs = tables.email_log!.filter((l) => l.kind === "ATTENDANCE_DAILY");
+    assert.equal(attDailyLogs.length, 2, "Both /mark and /mark-batch must log ATTENDANCE_DAILY notices");
+    for (const log of attDailyLogs) {
+      assert.ok(!log.recipients.includes("tglbiz101@gmail.com"), "ATTENDANCE_DAILY must NOT email Admin live");
+      assert.ok(log.recipients.includes("rohan.stu@example.org"));
+      assert.ok(log.recipients.includes("parent.sharma@example.org"));
+    }
+
+    const batchClassReport = tables.email_log!.find((l) => l.kind === "ATTENDANCE_CLASS_REPORT");
+    assert.ok(batchClassReport, "POST /mark-batch must send teacher class report (not live admin email)");
+    assert.deepEqual(batchClassReport.recipients, ["anita.teacher@example.org"]);
+
+    // Verify both /mark (updated marked_at on pre-existing row) and /mark-batch rows exist cleanly
+    assert.equal(tables.attendance!.length, 2);
+    const markedRow = tables.attendance!.find((a) => a.id === "att-slot-precreated-1");
+    assert.equal(markedRow?.status, "present");
+    assert.ok(markedRow?.marked_at, "POST /mark must stamp marked_at for digest rollup");
+
+    // 3c. Admin daily digest rolls up both /mark and /mark-batch records to tglbiz101@gmail.com
+    const origLog = console.log;
+    let simulatedDigestOut = "";
+    console.log = (...args: any[]) => {
+      simulatedDigestOut += args.map(String).join(" ") + "\n";
+    };
+    let digestSent = false;
+    try {
+      digestSent = await TimedEmailScheduler.processAdminDailyDigest("2026-12-22", 8, true);
+    } finally {
+      console.log = origLog;
+    }
+    assert.equal(digestSent, true);
+    const digestRow = tables.email_log!.find((l) => l.kind === "ADMIN_DAILY_DIGEST");
+    assert.ok(digestRow, "ADMIN_DAILY_DIGEST must be created");
+    assert.deepEqual(digestRow.recipients, ["tglbiz101@gmail.com"]);
+    assert.ok(simulatedDigestOut.includes("2026-12-22"));
   });
 });

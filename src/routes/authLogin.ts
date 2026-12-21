@@ -9,6 +9,36 @@ import { parseEnv } from "../utils/parseEnv.js";
 
 const router = Router();
 
+function isAuthInfrastructureError(err: any): boolean {
+  if (!err) return false;
+  const status = Number(err.status || err.statusCode || 0);
+  if (status >= 500 || status === 0 && !String(err.message || "").toLowerCase().includes("invalid")) {
+    const msg = String(err.message || "").toLowerCase();
+    if (
+      msg.includes("fetch failed") ||
+      msg.includes("enotfound") ||
+      msg.includes("econnrefused") ||
+      msg.includes("etimedout") ||
+      msg.includes("eai_again") ||
+      msg.includes("network") ||
+      msg.includes("timeout") ||
+      msg.includes("invalid api key")
+    ) {
+      return true;
+    }
+    if (status >= 500) return true;
+  }
+  const msg = String(err.message || err.cause?.code || "").toLowerCase();
+  return (
+    msg.includes("fetch failed") ||
+    msg.includes("enotfound") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("eai_again") ||
+    msg.includes("invalid api key")
+  );
+}
+
 // Dedicated rate limiter by IP for login attempts (15 per minute)
 const loginIpRateLimit = rateLimit({
   max: 15,
@@ -79,20 +109,36 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
         const formattedPlus1 = `+1${tenDigits}`;
 
         // Search profiles by parent phone
-        const { data: parentProf } = await supabaseAdmin
+        const { data: parentProf, error: profErr } = await supabaseAdmin
           .from("profiles")
           .select("email")
           .eq("role", "PARENT")
           .or(`phone.eq.${formattedPlus1},phone.ilike.%${tenDigits}%`)
           .maybeSingle();
 
+        if (profErr && isAuthInfrastructureError(profErr)) {
+          return res.status(503).json({
+            success: false,
+            code: "AUTH_SERVICE_UNAVAILABLE",
+            message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+          });
+        }
+
         if (parentProf?.email) {
           targetEmail = String(parentProf.email).toLowerCase();
         } else {
           // Check students table parent_phones
-          const { data: studentsWithPhone } = await supabaseAdmin
+          const { data: studentsWithPhone, error: stuPhoneErr } = await supabaseAdmin
             .from("students")
             .select("parent_emails, parent_phones");
+
+          if (stuPhoneErr && isAuthInfrastructureError(stuPhoneErr)) {
+            return res.status(503).json({
+              success: false,
+              code: "AUTH_SERVICE_UNAVAILABLE",
+              message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+            });
+          }
 
           for (const st of (studentsWithPhone || []) as any[]) {
             const pPhones = (st.parent_phones || []).map((p: string) => String(p).replace(/\D/g, ""));
@@ -109,31 +155,55 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
         // ID code lookup: Student ID (TGST...), Teacher ID (TGT...), or Parent ID (TGP...)
         const codeUpper = cleanIdentifier.toUpperCase();
 
-        const { data: stu } = await supabaseAdmin
+        const { data: stu, error: stuErr } = await supabaseAdmin
           .from("students")
           .select("email, student_id_code")
           .eq("student_id_code", codeUpper)
           .maybeSingle();
+
+        if (stuErr && isAuthInfrastructureError(stuErr)) {
+          return res.status(503).json({
+            success: false,
+            code: "AUTH_SERVICE_UNAVAILABLE",
+            message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+          });
+        }
 
         if (stu) {
           targetEmail = stu.email
             ? String(stu.email).toLowerCase()
             : `${codeUpper.toLowerCase()}@login.topgrade.local`;
         } else {
-          const { data: tch } = await supabaseAdmin
+          const { data: tch, error: tchErr } = await supabaseAdmin
             .from("teachers")
             .select("email")
             .eq("teacher_id_code", codeUpper)
             .maybeSingle();
 
+          if (tchErr && isAuthInfrastructureError(tchErr)) {
+            return res.status(503).json({
+              success: false,
+              code: "AUTH_SERVICE_UNAVAILABLE",
+              message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+            });
+          }
+
           if (tch?.email) {
             targetEmail = String(tch.email).toLowerCase();
           } else {
-            const { data: par } = await supabaseAdmin
+            const { data: par, error: parErr } = await supabaseAdmin
               .from("parents")
               .select("email, parent_id_code")
               .eq("parent_id_code", codeUpper)
               .maybeSingle();
+
+            if (parErr && isAuthInfrastructureError(parErr)) {
+              return res.status(503).json({
+                success: false,
+                code: "AUTH_SERVICE_UNAVAILABLE",
+                message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+              });
+            }
 
             if (par) {
               targetEmail = par.email
@@ -156,9 +226,19 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
     }
 
     // 5. Authenticate via Supabase Auth using isolated client (preserves supabaseAdmin service_role)
+    const sbUrl = (process.env.SUPABASE_URL || "").trim();
+    const sbKey = (process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+    if (!sbUrl || !sbKey) {
+      return res.status(503).json({
+        success: false,
+        code: "AUTH_SERVICE_UNAVAILABLE",
+        message: "Authentication service is not configured. Please check backend environment settings."
+      });
+    }
+
     const authClient = createClient(
-      process.env.SUPABASE_URL || "",
-      process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "",
+      sbUrl,
+      sbKey,
       {
         auth: {
           persistSession: false,
@@ -176,6 +256,15 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
       email: targetEmail,
       password: cleanPassword
     });
+
+    if (authResult.error && isAuthInfrastructureError(authResult.error)) {
+      console.error(`[authLogin] Supabase Auth unreachable for "${cleanIdentifier}":`, authResult.error.message);
+      return res.status(503).json({
+        success: false,
+        code: "AUTH_SERVICE_UNAVAILABLE",
+        message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+      });
+    }
 
     // Flexible tolerance for common TopGrade password variants (@ symbol, missing '!', case, admin prefix)
     if ((authResult.error || !authResult.data?.user) && (cleanPassword.toLowerCase().includes("topgrade"))) {
@@ -214,6 +303,13 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
           email: targetEmail,
           password: altPassword
         });
+        if (retryResult.error && isAuthInfrastructureError(retryResult.error)) {
+          return res.status(503).json({
+            success: false,
+            code: "AUTH_SERVICE_UNAVAILABLE",
+            message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+          });
+        }
         if (!retryResult.error && retryResult.data?.user && retryResult.data?.session) {
           authResult = retryResult;
           break;
@@ -224,6 +320,13 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
     const { data: authData, error: authError } = authResult;
 
     if (authError || !authData?.user || !authData?.session) {
+      if (isAuthInfrastructureError(authError)) {
+        return res.status(503).json({
+          success: false,
+          code: "AUTH_SERVICE_UNAVAILABLE",
+          message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+        });
+      }
       console.warn(`[authLogin] Supabase Auth failure for identifier "${cleanIdentifier}": ${authError?.message || "Missing user/session"}`);
       loginAttemptTracker.recordFailure(ip, cleanIdentifier);
       return res.status(401).json({
@@ -285,6 +388,13 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error(`[authLogin] Exception during login resolution for "${cleanIdentifier}":`, err?.message || err);
+    if (isAuthInfrastructureError(err)) {
+      return res.status(503).json({
+        success: false,
+        code: "AUTH_SERVICE_UNAVAILABLE",
+        message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
+      });
+    }
     loginAttemptTracker.recordFailure(ip, cleanIdentifier);
     return res.status(401).json({
       success: false,

@@ -319,16 +319,16 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
     }
     const { data: sbTeacher } = await sbQuery.maybeSingle();
     if (sbTeacher) {
-      currentTeacher = sbTeacher;
+      currentTeacher = { ...sbTeacher };
     } else {
       const targetEmail = t.email || loggedInUser?.email;
       if (targetEmail) {
         const { data: sbByEmail } = await supabaseAdmin.from("teachers").select("*").eq("email", targetEmail).maybeSingle();
-        if (sbByEmail) currentTeacher = sbByEmail;
+        if (sbByEmail) currentTeacher = { ...sbByEmail };
       }
       if (!currentTeacher && loggedInUser?.id) {
         const { data: sbByUid } = await supabaseAdmin.from("teachers").select("*").eq("user_id", loggedInUser.id).maybeSingle();
-        if (sbByUid) currentTeacher = sbByUid;
+        if (sbByUid) currentTeacher = { ...sbByUid };
       }
     }
   } catch (sbErr) {
@@ -412,7 +412,23 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
     payload: updateRow
   });
 
-  // Requirement 3 / Event Rule #2: Every time any teacher field is updated, send email to Teacher (if real) and Admin with skip logging
+  await notifyTeacherUpdated(currentTeacher, updatedTeacher, teacherId);
+
+  res.status(200).json({
+    success: true,
+    message: `Teacher '${updatedTeacher?.name || teacherId}' updated successfully!`,
+    data: updatedTeacher
+  });
+};
+
+/**
+ * Diffs changed teacher fields and sends TEACHER_UPDATED emails to Teacher (if real email) and Admin.
+ */
+export async function notifyTeacherUpdated(
+  beforeTeacher: Record<string, any> | null,
+  afterTeacher: Record<string, any>,
+  teacherKey: string
+): Promise<{ changedFields: string[]; skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> }> {
   const teacherFields: Array<{ label: string; key: string }> = [
     { label: "Full Name", key: "name" },
     { label: "Email Address", key: "email" },
@@ -440,61 +456,80 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
 
   const changes: Array<{ label: string; before: string; after: string }> = [];
   for (const f of teacherFields) {
-    const b = stringifyTeacherVal(currentTeacher?.[f.key]);
-    const a = stringifyTeacherVal(updatedTeacher?.[f.key]);
+    const b = stringifyTeacherVal(beforeTeacher?.[f.key]);
+    const a = stringifyTeacherVal(afterTeacher?.[f.key]);
     if (b.toLowerCase() !== a.toLowerCase() && (b || a)) {
       changes.push({ label: f.label, before: b || "(empty)", after: a || "(empty)" });
     }
   }
 
-  if (changes.length > 0) {
-    const today = instituteToday();
-    const adminEmail = getPrimaryAdminEmail();
-    const teacherName = updatedTeacher.name || currentTeacher?.name || "Faculty Member";
-    const teacherEmail = updatedTeacher.email || currentTeacher?.email;
-    const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
-
-    const listHtml = `
-      <ul style="margin:8px 0;padding-left:20px;line-height:1.6;">
-        ${changes.map(c => `<li><strong>${c.label}:</strong> <span style="text-decoration:line-through;color:#94a3b8;">${c.before}</span> &rarr; <span style="color:#004ac6;font-weight:600;">${c.after}</span></li>`).join("")}
-      </ul>
-    `;
-    const message = `Faculty profile for <strong>${teacherName}</strong> was updated on ${today}.<br><br><strong>Changes recorded:</strong><br>${listHtml}<br>If you did not request or expect these changes, please review the faculty directory in the portal.`;
-    const subject = `Faculty Profile Updated: ${teacherName}`;
-
-    // 1. Dispatch to Teacher (skip + log if missing/placeholder)
-    if (teacherEmail && isRealEmail(teacherEmail)) {
-      void dispatchMultiChannelNotification({
-        eventType: "TEACHER_ASSIGNMENT",
-        subject,
-        message,
-        recipients: [{ role: "TEACHER", email: teacherEmail, name: teacherName, phone: updatedTeacher.phone || "" }]
-      }).then(res => {
-        void logEmail("TEACHER_UPDATED", teacherId, today, [teacherEmail], subject, statusFromDispatch(res), res.failures.join("; ") || undefined, message, { changedFields: changes.map(c => c.label) });
-      }).catch(err => console.warn("Notice dispatching teacher update email:", err?.message));
-    } else {
-      skippedRecipients.push({ role: "TEACHER", name: teacherName, email: teacherEmail || "", reason: "No real teacher email on file" });
-    }
-
-    // 2. Dispatch to Admin
-    if (adminEmail && isRealEmail(adminEmail)) {
-      void dispatchMultiChannelNotification({
-        eventType: "TEACHER_ASSIGNMENT",
-        subject: `[ADMIN ALERT] ${subject}`,
-        message: `Administrator Copy:<br><br>${message}`,
-        recipients: [{ role: "ADMIN", email: adminEmail, name: "Administrator", phone: "" }]
-      }).then(res => {
-        void logEmail("TEACHER_UPDATED", teacherId, today, [adminEmail], `[ADMIN ALERT] ${subject}`, statusFromDispatch(res), res.failures.join("; ") || undefined, message, { ...(skippedRecipients.length > 0 ? { skippedRecipients } : {}), changedFields: changes.map(c => c.label) });
-      }).catch(err => console.warn("Notice dispatching admin teacher update email:", err?.message));
-    }
+  if (changes.length === 0) {
+    return { changedFields: [], skippedRecipients: [] };
   }
 
-  res.status(200).json({
-    success: true,
-    message: `Teacher '${updatedTeacher?.name || teacherId}' updated successfully!`,
-    data: updatedTeacher
-  });
-};
+  const today = instituteToday();
+  const adminEmail = getPrimaryAdminEmail();
+  const teacherName = afterTeacher.name || beforeTeacher?.name || "Faculty Member";
+  const teacherEmail = afterTeacher.email || beforeTeacher?.email;
+  const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
+
+  const listHtml = `
+    <ul style="margin:8px 0;padding-left:20px;line-height:1.6;">
+      ${changes.map(c => `<li><strong>${c.label}:</strong> <span style="text-decoration:line-through;color:#94a3b8;">${c.before}</span> &rarr; <span style="color:#004ac6;font-weight:600;">${c.after}</span></li>`).join("")}
+    </ul>
+  `;
+  const message = `Faculty profile for <strong>${teacherName}</strong> was updated on ${today}.<br><br><strong>Changes recorded:</strong><br>${listHtml}<br>If you did not request or expect these changes, please review the faculty directory in the portal.`;
+  const subject = `Faculty Profile Updated: ${teacherName}`;
+
+  const recipients: Array<{ role: "TEACHER" | "ADMIN"; email: string; name: string; phone: string }> = [];
+  if (teacherEmail && isRealEmail(teacherEmail)) {
+    recipients.push({ role: "TEACHER", email: teacherEmail, name: teacherName, phone: afterTeacher.phone || "" });
+  } else {
+    skippedRecipients.push({ role: "TEACHER", name: teacherName, email: teacherEmail || "", reason: "No real teacher email on file" });
+  }
+
+  if (adminEmail && isRealEmail(adminEmail) && String(adminEmail).toLowerCase() !== String(teacherEmail || "").toLowerCase()) {
+    recipients.push({ role: "ADMIN", email: adminEmail, name: "Administrator", phone: "" });
+  }
+
+  try {
+    const dispatchRes = await dispatchMultiChannelNotification({
+      eventType: "TEACHER_ASSIGNMENT",
+      subject,
+      message,
+      recipients
+    });
+    if (dispatchRes.skippedRecipients) {
+      skippedRecipients.push(...dispatchRes.skippedRecipients);
+    }
+    await logEmail(
+      "TEACHER_UPDATED",
+      teacherKey,
+      today,
+      recipients.map(r => r.email),
+      subject,
+      statusFromDispatch(dispatchRes),
+      dispatchRes.failures.join("; ") || undefined,
+      message,
+      { skippedRecipients, changedFields: changes.map(c => c.label) }
+    );
+  } catch (err: any) {
+    console.warn("Notice dispatching teacher update email:", err?.message);
+    await logEmail(
+      "TEACHER_UPDATED",
+      teacherKey,
+      today,
+      recipients.map(r => r.email),
+      subject,
+      "failed",
+      err?.message,
+      message,
+      { skippedRecipients, changedFields: changes.map(c => c.label) }
+    ).catch(() => undefined);
+  }
+
+  return { changedFields: changes.map(c => c.label), skippedRecipients };
+}
 
 router.put("/edit/:id", updateTeacherHandler);
 router.put("/:id", updateTeacherHandler);
@@ -976,14 +1011,40 @@ router.get("/:id/history", async (req, res): Promise<any> => {
 // PUT: Update Teacher Working Days & Shift Availability
 router.put("/:id/availability", async (req, res): Promise<any> => {
   try {
-    const { id } = req.params;
+    const id = String(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id || "");
     if (!(await teacherSelfOrAdmin(req, res, id))) return;
     const { availabilityDays, availabilitySlots } = req.body;
 
-    await supabaseAdmin.from("teachers").update({
+    const { data: beforeTeacher } = await supabaseAdmin
+      .from("teachers")
+      .select("*")
+      .or(`id.eq.${id},teacher_id_code.eq.${id}`)
+      .maybeSingle();
+
+    const { data: afterRow } = await supabaseAdmin
+      .from("teachers")
+      .update({
+        availability_days: availabilityDays,
+        availability_slots: availabilitySlots,
+        updated_at: new Date().toISOString()
+      })
+      .or(`id.eq.${id},teacher_id_code.eq.${id}`)
+      .select("*")
+      .maybeSingle();
+
+    const effectiveAfter = afterRow || {
+      ...(beforeTeacher || { id }),
       availability_days: availabilityDays,
       availability_slots: availabilitySlots
-    }).or(`id.eq.${id},teacher_id_code.eq.${id}`);
+    };
+
+    await notifyTeacherUpdated(beforeTeacher || null, effectiveAfter, id);
+    void recordDomainEvent({
+      type: "teacher.updated",
+      entity: "teachers",
+      entity_id: effectiveAfter.id || id,
+      payload: { availability_days: availabilityDays, availability_slots: availabilitySlots }
+    });
 
     return res.status(200).json({
       success: true,

@@ -795,7 +795,11 @@ export class ScheduleDataService {
   /**
    * Enroll one or more students into a specific class slot with capacity and student collision checks
    */
-  static async enrollStudentsInSlot(scheduleId: string, studentIds: string[]): Promise<{ slot: ScheduleSlot; enrolledCount: number }> {
+  static async enrollStudentsInSlot(scheduleId: string, studentIds: string[]): Promise<{
+    slot: ScheduleSlot;
+    enrolledCount: number;
+    newlyEnrolled: Array<{ studentId: string; bookingId: string; remainingBalance: number }>;
+  }> {
     const all = await this.listSchedules();
     const slot = all.find(s => s.id === scheduleId);
     if (!slot) {
@@ -808,7 +812,7 @@ export class ScheduleDataService {
     const newStudentIds = studentIds.filter(id => !currentStudentIds.has(id) && !currentStudentCodes.has(id));
 
     if (newStudentIds.length === 0) {
-      return { slot, enrolledCount: currentEnrolled.length };
+      return { slot, enrolledCount: currentEnrolled.length, newlyEnrolled: [] };
     }
 
     const maxCapacity = slot.max_capacity || 15;
@@ -849,6 +853,7 @@ export class ScheduleDataService {
 
     const nowIso = new Date().toISOString();
     const enrolledStudentsToAdd: ScheduleStudent[] = [];
+    const newlyEnrolled: Array<{ studentId: string; bookingId: string; remainingBalance: number }> = [];
 
     for (const studentId of newStudentIds) {
       const studentObj = stuMap.get(studentId);
@@ -857,7 +862,12 @@ export class ScheduleDataService {
       const studentCode = studentObj?.student_id_code || (studentId.startsWith("TG-STU") ? studentId : undefined);
 
       // Book student into slot via unified token architecture
-      await ScheduleSlotService.bookSlot(effectiveStudentId, slot.id);
+      const booking = await ScheduleSlotService.bookSlot(effectiveStudentId, slot.id);
+      newlyEnrolled.push({
+        studentId: effectiveStudentId,
+        bookingId: booking.bookingId,
+        remainingBalance: booking.balance
+      });
 
       const entry: ScheduleStudent = {
         id: `st-map-${slot.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -891,7 +901,7 @@ export class ScheduleDataService {
     slot.students = [...currentEnrolled, ...enrolledStudentsToAdd];
     inMemorySchedules.set(slot.id, slot);
 
-    return { slot, enrolledCount: slot.students.length };
+    return { slot, enrolledCount: slot.students.length, newlyEnrolled };
   }
 
   /**
