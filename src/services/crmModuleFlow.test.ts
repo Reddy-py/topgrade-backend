@@ -11,7 +11,7 @@ import {
   toggleStudentStatusService,
   updateStudentService
 } from "./studentService.js";
-import { updateTeacherHandler, deleteTeacherHandler } from "../routes/teachers.js";
+import { updateTeacherHandler, deleteTeacherHandler, createTeacherHandler } from "../routes/teachers.js";
 import {
   createFreeCourseRegistrationRequest,
   decideCourseRegistrationRequest,
@@ -101,14 +101,22 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
       }
       if (state.mode === "upsert") {
         const rows = Array.isArray(state.payload) ? state.payload : [state.payload];
+        const upserted: any[] = [];
         for (const r of rows) {
           const idx = list.findIndex(
             (ex) => (r.id && ex.id === r.id) || (table === "token_wallets" && ex.student_id === r.student_id && ex.course_id === r.course_id)
           );
-          if (idx >= 0) list[idx] = { ...list[idx], ...r };
-          else list.push({ id: r.id || `${table}-${Date.now()}`, ...r });
+          if (idx >= 0) {
+            list[idx] = { ...list[idx], ...r };
+            upserted.push(list[idx]);
+          } else {
+            const created = { id: r.id || `${table}-${Date.now()}`, ...r };
+            list.push(created);
+            upserted.push(created);
+          }
         }
-        return { data: rows, error: null };
+        if (state.singleMode) return { data: upserted[0] || null, error: null };
+        return { data: upserted, error: null };
       }
       if (state.mode === "update") {
         const matched = applyFilters(list);
@@ -1031,5 +1039,30 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     const archivedTeacher = tables.teachers!.find((t) => t.id === delTeacherUuid);
     assert.equal(archivedTeacher?.status, "Archived");
     assert.equal(archivedTeacher?.is_active, false);
+  });
+
+  it("11. createTeacherHandler persists teacher with backend TGT code solely server-side and emits teacher.created", async () => {
+    const origAuthAdmin = (supabaseAdmin as any).auth;
+    (supabaseAdmin as any).auth = {
+      admin: {
+        listUsers: async () => ({ data: { users: [] }, error: null }),
+        createUser: async ({ email }: any) => ({ data: { user: { id: "auth-tch-new-1", email } }, error: null }),
+        updateUserById: async () => ({ data: {}, error: null })
+      }
+    };
+    try {
+      const cReq = makeReqRes(
+        {},
+        { name: "Dr. Alan Turing", email: "alan.turing@example.org", specialization: "Algorithms" },
+        { id: "admin-1", role: "ADMIN", email: "tglbiz101@gmail.com" }
+      );
+      await createTeacherHandler(cReq.req, cReq.res);
+      assert.equal(cReq.getStatus(), 201, `Expected 201, got ${cReq.getStatus()}: ${JSON.stringify(cReq.getBody())}`);
+      assert.ok(String(cReq.getBody()?.data?.teacher_id_code || "").startsWith("TGT"));
+      assert.ok(tables.teachers!.some((t) => t.email === "alan.turing@example.org"));
+      assert.ok(tables.domain_events!.some((ev) => ev.type === "teacher.created"));
+    } finally {
+      (supabaseAdmin as any).auth = origAuthAdmin;
+    }
   });
 });

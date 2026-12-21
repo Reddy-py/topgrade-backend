@@ -161,8 +161,9 @@ export const createTeacherHandler = async (req: express.Request, res: express.Re
       .single();
 
     if (tUpsertErr) {
-      console.warn("Supabase teacher upsert error:", tUpsertErr.message);
-    } else if (inserted) {
+      throw new Error(`Failed to persist teacher record: ${tUpsertErr.message}`);
+    }
+    if (inserted) {
       savedTeacher = inserted;
     }
   } catch (error: any) {
