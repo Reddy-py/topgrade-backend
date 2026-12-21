@@ -26,6 +26,7 @@ import { TimedEmailScheduler } from "./timedEmailScheduler.js";
 import { getCoursesHandler } from "../routes/courses.js";
 import { allocateScheduleHandler, enrollStudentsHandler } from "../routes/schedule.js";
 import { markAttendanceHandler, markBatchAttendanceHandler, createAttendanceSessionHandler } from "../routes/attendance.js";
+import { payFeeHandler } from "../routes/fees.js";
 
 function makeReqRes(query: Record<string, any> = {}, body: Record<string, any> = {}, user?: any) {
   let statusCode = 200;
@@ -1113,6 +1114,45 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
       await createAttendanceSessionHandler(failReq.req, failReq.res);
       assert.equal(failReq.getStatus(), 500);
       assert.match(String(failReq.getBody()?.message || ""), /Simulated course update failure/);
+    } finally {
+      (supabaseAdmin as any).from = prevFrom;
+    }
+  });
+
+  it("13. payFeeHandler persists fee row solely on backend and aborts with 500 without email when DB fails", async () => {
+    tables.fees = [];
+    tables.email_log = [];
+    const okReq = makeReqRes(
+      {},
+      { studentId: "11111111-1111-4111-8111-111111111116", studentName: "Rohan Sharma", feeType: "Tuition Fee", amountPaid: 100, discountAmount: 10, parentEmail: "parent.sharma@example.org" },
+      { id: "admin-1", role: "ADMIN" }
+    );
+    await payFeeHandler(okReq.req, okReq.res);
+    assert.equal(okReq.getStatus(), 201);
+    assert.equal(tables.fees!.length, 1);
+    assert.equal(tables.fees![0].amount_paid, 90);
+
+    const prevFrom = (supabaseAdmin as any).from;
+    (supabaseAdmin as any).from = (table: string) => {
+      const b = makeBuilder(table);
+      if (table === "fees") {
+        b.insert = () => ({
+          select: () => ({
+            single: async () => ({ data: null, error: { message: "Simulated fees constraint failure" } })
+          })
+        });
+      }
+      return b;
+    };
+    try {
+      const failReq = makeReqRes(
+        {},
+        { studentId: "11111111-1111-4111-8111-111111111116", studentName: "Rohan Sharma", amountPaid: 50, parentEmail: "parent.sharma@example.org" },
+        { id: "admin-1", role: "ADMIN" }
+      );
+      await payFeeHandler(failReq.req, failReq.res);
+      assert.equal(failReq.getStatus(), 500);
+      assert.equal(tables.fees!.length, 1, "Failed backend pay must not create orphan fee rows");
     } finally {
       (supabaseAdmin as any).from = prevFrom;
     }

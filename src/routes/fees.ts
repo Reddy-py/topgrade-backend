@@ -61,7 +61,7 @@ router.get("/list", authenticateJwt, authorizePermission("fees.view"), async (re
 });
 
 // POST: Process Fee Payment with Multi-Method, Cheque Scanning & Discount Ledger
-router.post("/pay", authenticateJwt, authorizePermission("fees.pay"), async (req: AuthenticatedRequest, res) => {
+export const payFeeHandler = async (req: AuthenticatedRequest, res: express.Response) => {
   const p = req.body;
 
   try {
@@ -100,36 +100,39 @@ router.post("/pay", authenticateJwt, authorizePermission("fees.pay"), async (req
 
     let savedData = paymentRecord;
 
-    // Persist directly into Supabase 'fees' table
-    try {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.studentId || "");
-      const supabaseFeeRow = {
-        student_id: isUuid ? p.studentId : null,
-        student_name: p.studentName || "Student",
-        fee_type: p.feeType || "Tuition Fee",
-        amount_paid: finalPayable,
-        payment_date: new Date().toISOString(),
-        status: isCheque ? "Pending Clearance" : "Completed"
+    // Persist directly into Supabase 'fees' table (sole writer)
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p.studentId || "");
+    const supabaseFeeRow = {
+      student_id: isUuid ? p.studentId : null,
+      student_name: p.studentName || "Student",
+      fee_type: p.feeType || "Tuition Fee",
+      amount_paid: finalPayable,
+      payment_date: new Date().toISOString(),
+      status: isCheque ? "Pending Clearance" : "Completed"
+    };
+
+    const { data, error } = await supabaseAdmin
+      .from("fees")
+      .insert([supabaseFeeRow])
+      .select()
+      .single();
+
+    if (!error && data) {
+      savedData = {
+        ...paymentRecord,
+        id: data.id,
+        receipt_number: receiptNumber
       };
-
-      const { data, error } = await supabaseAdmin
-        .from("fees")
-        .insert([supabaseFeeRow])
-        .select()
-        .single();
-
-      if (!error && data) {
-        savedData = {
-          ...paymentRecord,
-          id: data.id,
-          receipt_number: receiptNumber
-        };
-      } else {
-        console.warn("Notice: Supabase fee insert fallback:", error?.message);
-        inMemoryPayments.unshift(paymentRecord);
+    } else if (error) {
+      const msg = String(error.message || "");
+      const isInfraMissing =
+        error.code === "42P01" ||
+        msg.includes("schema cache") ||
+        msg.includes("fetch failed");
+      if (!isInfraMissing) {
+        return res.status(500).json({ success: false, message: `Failed to persist fee payment: ${msg}` });
       }
-    } catch (err: any) {
-      console.warn("Supabase fee insert caught:", err?.message);
+      console.warn("Notice: Supabase fee insert fallback:", msg);
       inMemoryPayments.unshift(paymentRecord);
     }
 
@@ -156,6 +159,8 @@ router.post("/pay", authenticateJwt, authorizePermission("fees.pay"), async (req
     console.error("Payment Processing Error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
-});
+};
+
+router.post("/pay", authenticateJwt, authorizePermission("fees.pay"), payFeeHandler);
 
 export default router;
