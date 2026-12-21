@@ -743,18 +743,92 @@ router.get("/sessions", async (req, res) => {
 });
 
 // 9. SCHEDULE DYNAMIC ATTENDANCE SESSION FOR ANY COURSE (POST /api/attendance/sessions/create)
-router.post("/sessions/create", (req, res) => {
+export const createAttendanceSessionHandler = async (req: express.Request, res: express.Response): Promise<any> => {
   try {
-    const { courseId, courseName, teacherId, teacherName, dayOfWeek, slotName, startTimeIso, endTimeIso, graceMinutes } = req.body;
+    const {
+      courseId,
+      courseName,
+      teacherId,
+      teacherName,
+      dayOfWeek,
+      slotName,
+      room,
+      programTrack,
+      startTimeIso,
+      endTimeIso,
+      graceMinutes
+    } = req.body || {};
 
     if (!courseName) {
       return res.status(400).json({ success: false, message: "Course Name is required." });
     }
 
-    const sessionId = `sess-${(courseId || 'crs').toLowerCase().replace(/[^a-z0-9]/g, '-')}-${Date.now().toString().slice(-4)}`;
+    const sessionId = `sess-${(courseId || "crs").toLowerCase().replace(/[^a-z0-9]/g, "-")}-${Date.now().toString().slice(-4)}`;
     const nowIso = new Date().toISOString();
     const start = startTimeIso || nowIso;
     const end = endTimeIso || new Date(Date.now() + 7200000).toISOString();
+
+    // Persist course_material.schedule update server-side before confirming session creation
+    let courseMaterialUpdated = false;
+    if (dayOfWeek && slotName) {
+      let targetCourse: any = null;
+      if (courseId) {
+        const { data, error: fetchErr } = await supabaseAdmin
+          .from("courses")
+          .select("id, course_material")
+          .eq("id", String(courseId))
+          .maybeSingle();
+        if (fetchErr) {
+          throw new Error(`Failed to look up course metadata: ${fetchErr.message}`);
+        }
+        targetCourse = data;
+      }
+      if (!targetCourse && courseName) {
+        const { data, error: nameErr } = await supabaseAdmin
+          .from("courses")
+          .select("id, course_material")
+          .ilike("name", String(courseName).trim())
+          .maybeSingle();
+        if (nameErr) {
+          throw new Error(`Failed to look up course by name: ${nameErr.message}`);
+        }
+        targetCourse = data;
+      }
+
+      if (targetCourse?.id) {
+        let meta: any = {};
+        try {
+          if (typeof targetCourse.course_material === "string") {
+            meta = JSON.parse(targetCourse.course_material);
+          } else if (targetCourse.course_material && typeof targetCourse.course_material === "object") {
+            meta = { ...targetCourse.course_material };
+          }
+        } catch {
+          meta = {};
+        }
+        const curSchedule = Array.isArray(meta.schedule) ? meta.schedule : [];
+        const newSlot = {
+          id: sessionId,
+          day: dayOfWeek,
+          slot: slotName,
+          room: room || "Computer Lab 1",
+          programTrack: programTrack || "Core Foundations & Concepts",
+          teacherName: teacherName || "Assigned Faculty",
+          teacherId: teacherId || ""
+        };
+        meta.schedule = [...curSchedule, newSlot];
+
+        const { error: updateErr } = await supabaseAdmin
+          .from("courses")
+          .update({ course_material: JSON.stringify(meta) })
+          .eq("id", targetCourse.id);
+
+        if (updateErr) {
+          throw new Error(`Failed to update course schedule metadata: ${updateErr.message}`);
+        }
+        courseMaterialUpdated = true;
+      }
+    }
 
     const newSession = SessionAttendanceService.generateSessionQrToken({
       classSessionId: sessionId,
@@ -770,21 +844,24 @@ router.post("/sessions/create", (req, res) => {
     (newSession as any).dayOfWeek = dayOfWeek || "Today";
     (newSession as any).slotName = slotName || "Standard Class Slot";
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
-      message: `Live Attendance Session for '${courseName}' scheduled for ${dayOfWeek || 'Today'} (${slotName || 'Active Slot'}) with QR Code!`,
+      message: `Live Attendance Session for '${courseName}' scheduled for ${dayOfWeek || "Today"} (${slotName || "Active Slot"}) with QR Code!`,
       data: {
         ...newSession,
+        courseMaterialUpdated,
         qrMockUrl: `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(newSession.qrToken)}`
       }
     });
   } catch (err: any) {
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      message: "Failed to schedule course attendance session.",
-      error: err.message
+      message: err?.message || "Failed to schedule course attendance session.",
+      error: err?.message
     });
   }
-});
+};
+
+router.post("/sessions/create", createAttendanceSessionHandler);
 
 export default router;

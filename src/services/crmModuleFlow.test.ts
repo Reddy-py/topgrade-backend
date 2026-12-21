@@ -25,7 +25,7 @@ import { ScheduleSlotService } from "./scheduleSlotService.js";
 import { TimedEmailScheduler } from "./timedEmailScheduler.js";
 import { getCoursesHandler } from "../routes/courses.js";
 import { allocateScheduleHandler, enrollStudentsHandler } from "../routes/schedule.js";
-import { markAttendanceHandler, markBatchAttendanceHandler } from "../routes/attendance.js";
+import { markAttendanceHandler, markBatchAttendanceHandler, createAttendanceSessionHandler } from "../routes/attendance.js";
 
 function makeReqRes(query: Record<string, any> = {}, body: Record<string, any> = {}, user?: any) {
   let statusCode = 200;
@@ -1063,6 +1063,58 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
       assert.ok(tables.domain_events!.some((ev) => ev.type === "teacher.created"));
     } finally {
       (supabaseAdmin as any).auth = origAuthAdmin;
+    }
+  });
+
+  it("12. createAttendanceSessionHandler persists course_material.schedule server-side and returns 500 without orphan session when DB fails", async () => {
+    const sessReq = makeReqRes(
+      {},
+      {
+        courseId: "crs-g6",
+        courseName: "Middle School Robotics",
+        dayOfWeek: "Wednesday",
+        slotName: "05:00 PM - 06:00 PM",
+        room: "Lab 3",
+        teacherId: "tch-1",
+        teacherName: "Anita Rao"
+      },
+      { id: "admin-1", role: "ADMIN" }
+    );
+    await createAttendanceSessionHandler(sessReq.req, sessReq.res);
+    assert.equal(sessReq.getStatus(), 201);
+    assert.equal(sessReq.getBody()?.data?.courseMaterialUpdated, true);
+
+    const updatedCourse = tables.courses!.find((c) => c.id === "crs-g6");
+    const parsedMeta = JSON.parse(String(updatedCourse?.course_material || "{}"));
+    assert.ok(Array.isArray(parsedMeta.schedule) && parsedMeta.schedule.some((s: any) => s.room === "Lab 3"));
+
+    // Simulated DB update error returns 500 loudly instead of succeeding silently
+    const prevFrom = (supabaseAdmin as any).from;
+    (supabaseAdmin as any).from = (table: string) => {
+      const b = makeBuilder(table);
+      if (table === "courses") {
+        b.update = () => ({
+          eq: async () => ({ data: null, error: { message: "Simulated course update failure" } })
+        });
+      }
+      return b;
+    };
+    try {
+      const failReq = makeReqRes(
+        {},
+        {
+          courseId: "crs-g6",
+          courseName: "Middle School Robotics",
+          dayOfWeek: "Thursday",
+          slotName: "06:00 PM - 07:00 PM"
+        },
+        { id: "admin-1", role: "ADMIN" }
+      );
+      await createAttendanceSessionHandler(failReq.req, failReq.res);
+      assert.equal(failReq.getStatus(), 500);
+      assert.match(String(failReq.getBody()?.message || ""), /Simulated course update failure/);
+    } finally {
+      (supabaseAdmin as any).from = prevFrom;
     }
   });
 });
