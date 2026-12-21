@@ -139,5 +139,3 @@ export async function releaseSlot(user: AuthenticatedUser, slotId: string): Prom
     enrolledCount: slot?.students?.length || 0
   }).catch(() => undefined);
 }
-
-export { ClaimError };

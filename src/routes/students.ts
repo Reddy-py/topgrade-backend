@@ -27,7 +27,7 @@ const router = express.Router();
  * POST /api/students/:id/send-parent-credentials & POST /api/students/send-parent-credentials
  * Dispatches official Parent Portal credentials to parent email.
  */
-export const sendParentCredentialsHandler = async (req: express.Request, res: express.Response) => {
+const sendParentCredentialsHandler = async (req: express.Request, res: express.Response) => {
   try {
     const studentId = (req.params.id || req.body?.studentId || req.body?.studentCode || req.query?.studentId) as string;
     if (!studentId) {
@@ -220,7 +220,7 @@ export const createStudentHandler = async (req: AuthenticatedRequest, res: expre
  * POST /api/students/:id/reset-password & POST /api/students/admin-reset-password
  * Admin resets student/parent account password with a fresh high-entropy temporary password.
  */
-export const adminResetPasswordHandler = async (req: AuthenticatedRequest, res: express.Response) => {
+const adminResetPasswordHandler = async (req: AuthenticatedRequest, res: express.Response) => {
   try {
     const target = req.body?.email || req.body?.userId || req.params?.id || req.body?.studentId;
     if (!target) {
@@ -368,7 +368,7 @@ router.post("/edit/:id", updateStudentHandler);
  * POST /api/students/:id/retry-login-sync
  * Retries login synchronization when initial auth provisioning had failed or hit limits
  */
-export const retryLoginSyncHandler = async (req: AuthenticatedRequest, res: express.Response) => {
+const retryLoginSyncHandler = async (req: AuthenticatedRequest, res: express.Response) => {
   try {
     const studentId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
     if (!studentId) {

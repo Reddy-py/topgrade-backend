@@ -9,7 +9,7 @@ import { getAllParentEmails } from "./eventEmailService.js";
 import { inMemoryStudentStore, getAllStudentsRaw } from "./studentService.js";
 import { appendCanSpamFooter } from "./parentEngagementService.js";
 
-export interface UpsellSuggestion {
+interface UpsellSuggestion {
   studentId: string;
   studentName: string;
   studentCode: string;
@@ -227,7 +227,7 @@ export async function computeUpsellSuggestions(targetStudentId?: string): Promis
   return suggestions;
 }
 
-export interface SendUpsellParams {
+interface SendUpsellParams {
   studentId?: string | undefined;
   suggestionType?: "FEWER_DAYS" | "COMPLETED_COURSE" | "FEW_HOURS_LEFT" | "LOW_HOURS" | undefined;
   suggestion?: UpsellSuggestion | undefined;

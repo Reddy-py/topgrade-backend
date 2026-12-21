@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 
-export interface RateLimitOptions {
+interface RateLimitOptions {
   max: number;
   windowMs: number;
   message?: string;

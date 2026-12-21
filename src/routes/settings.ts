@@ -11,7 +11,7 @@ import {
 const router = Router();
 
 // 50 US States + DC and territories
-export const US_STATES: Record<string, string> = {
+const US_STATES: Record<string, string> = {
   AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California",
   CO: "Colorado", CT: "Connecticut", DE: "Delaware", FL: "Florida", GA: "Georgia",
   HI: "Hawaii", ID: "Idaho", IL: "Illinois", IN: "Indiana", IA: "Iowa",
@@ -28,7 +28,7 @@ export const US_STATES: Record<string, string> = {
 /**
  * Validates US State (2-letter abbreviation or recognized full name)
  */
-export function validateUsState(input: string): { valid: boolean; normalized?: string; error?: string } {
+function validateUsState(input: string): { valid: boolean; normalized?: string; error?: string } {
   if (!input || !input.trim()) return { valid: false, error: "US State is required." };
   const trimmed = input.trim().toUpperCase();
   if (US_STATES[trimmed]) {
@@ -47,7 +47,7 @@ export function validateUsState(input: string): { valid: boolean; normalized?: s
 /**
  * Validates US ZIP Code (5 digits or ZIP+4)
  */
-export function validateUsZip(zip: string): { valid: boolean; normalized?: string; error?: string } {
+function validateUsZip(zip: string): { valid: boolean; normalized?: string; error?: string } {
   if (!zip || !zip.trim()) return { valid: false, error: "ZIP code is required." };
   const clean = zip.trim();
   const zipRegex = /^\d{5}(-\d{4})?$/;
@@ -60,7 +60,7 @@ export function validateUsZip(zip: string): { valid: boolean; normalized?: strin
 /**
  * Validates and normalizes US Phone number (+1 format)
  */
-export function validateUsPhone(phone: string): { valid: boolean; normalized?: string; error?: string } {
+function validateUsPhone(phone: string): { valid: boolean; normalized?: string; error?: string } {
   if (!phone || !phone.trim()) return { valid: false, error: "Phone number is required." };
   // Extract all digits
   const digits = phone.replace(/\D/g, "");
@@ -85,7 +85,7 @@ export function validateUsPhone(phone: string): { valid: boolean; normalized?: s
 /**
  * Validates IANA Time Zone string
  */
-export function validateIanaTimezone(tz: string): { valid: boolean; normalized?: string; error?: string } {
+function validateIanaTimezone(tz: string): { valid: boolean; normalized?: string; error?: string } {
   if (!tz || !tz.trim()) return { valid: false, error: "Timezone is required." };
   const clean = tz.trim();
   try {

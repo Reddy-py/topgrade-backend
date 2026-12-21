@@ -8,7 +8,7 @@ import { dispatchMultiChannelNotification } from "../services/notificationServic
 
 const router = express.Router();
 
-export let inMemoryPayments: any[] = [];
+let inMemoryPayments: any[] = [];
 
 // GET: Fetch fee records with RBAC & ownership filtering
 router.get("/list", authenticateJwt, authorizePermission("fees.view"), async (req: AuthenticatedRequest, res) => {

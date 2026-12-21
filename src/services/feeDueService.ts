@@ -6,7 +6,7 @@ import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { applyTokens } from "./tokenService.js";
 import { getCachedInstituteSettings } from "./instituteSettingsService.js";
 
-export type FeeDueStatus =
+type FeeDueStatus =
   | "UPCOMING"
   | "REMINDED_1"
   | "REMINDED_2"
@@ -22,7 +22,7 @@ export type PaymentMethod =
   | "zelle"
   | "other";
 
-export interface FeeDueRecord {
+interface FeeDueRecord {
   id: string;
   studentId: string;
   studentName: string;
@@ -52,7 +52,7 @@ export interface FeeDueRecord {
   updatedAt: string;
 }
 
-export interface FeeDueClaimRecord {
+interface FeeDueClaimRecord {
   id: string;
   feeDueId: string;
   studentId: string;
@@ -68,12 +68,12 @@ export interface FeeDueClaimRecord {
 
 // In-memory fallback stores for offline testing and development
 export const inMemoryFeeDues: FeeDueRecord[] = [];
-export const inMemoryFeeDueClaims: FeeDueClaimRecord[] = [];
+const inMemoryFeeDueClaims: FeeDueClaimRecord[] = [];
 
 /**
  * Generates an uppercase 6-character alphanumeric reference formatted as TG-XXXXXX
  */
-export function generateFeeInvoiceRef(): string {
+function generateFeeInvoiceRef(): string {
   const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"; // exclude easily confused chars like 0/O, 1/I
   let code = "";
   for (let i = 0; i < 6; i++) {
@@ -85,7 +85,7 @@ export function generateFeeInvoiceRef(): string {
 /**
  * Gets today's date in America/Chicago timezone as YYYY-MM-DD
  */
-export function getChicagoTodayStr(): string {
+function getChicagoTodayStr(): string {
   try {
     const formatter = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Chicago",

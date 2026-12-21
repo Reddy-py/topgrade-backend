@@ -31,7 +31,7 @@ export type EmailKind =
   | "EXAM_GOOD_LUCK"
   | string;
 
-export type EmailStatus = "sending" | "sent" | "failed" | "simulated" | "skipped";
+type EmailStatus = "sending" | "sent" | "failed" | "simulated" | "skipped";
 
 const STUCK_AFTER_MS = 15 * 60 * 1000;
 export const MAX_AUTO_RETRIES = 3;

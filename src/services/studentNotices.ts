@@ -70,13 +70,13 @@ const FIELDS: Array<{ label: string; get: (s: StudentDossier) => string }> = [
   { label: "Status", get: s => s.status },
 ];
 
-export interface FieldChange { label: string; before: string; after: string }
+interface FieldChange { label: string; before: string; after: string }
 
 const clean = (v: string): string => String(v ?? "").replace(/\s+/g, " ").trim();
 const show = (v: string): string => (v ? v : "(empty)");
 
 /** What changed between two versions of a student record, in plain words. Fees and payment details are never listed. */
-export function diffStudent(before: StudentDossier, after: StudentDossier): FieldChange[] {
+function diffStudent(before: StudentDossier, after: StudentDossier): FieldChange[] {
   const changes: FieldChange[] = [];
   for (const f of FIELDS) {
     const b = clean(f.get(before));

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { supabaseAdmin } from "../supabase.js";
 
-export interface SessionRecord {
+interface SessionRecord {
   sessionId: string;
   userId: string;
   lastActivity: number;
@@ -11,8 +11,8 @@ export interface SessionRecord {
   createdAt: number;
 }
 
-export const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes (300,000 ms)
-export const IDLE_GRACE_MS = 30 * 1000;       // 30 seconds grace (30,000 ms)
+const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes (300,000 ms)
+const IDLE_GRACE_MS = 30 * 1000;       // 30 seconds grace (30,000 ms)
 export const TOTAL_ALLOWED_IDLE_MS = IDLE_TIMEOUT_MS + IDLE_GRACE_MS; // 330,000 ms
 export const DB_THROTTLE_MS = 60 * 1000;      // 1 minute throttle for DB sync
 

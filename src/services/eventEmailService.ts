@@ -160,7 +160,7 @@ export async function sendStudentDetailsUpdatedNotice(
 // ---------------------------------------------------------------------------
 // EVENT 3: Student Enrolled, Class Created, Changed, Cancelled, Rescheduled
 // ---------------------------------------------------------------------------
-export interface ScheduleEventInput {
+interface ScheduleEventInput {
   actionType: "CLASS_CREATED" | "CLASS_RESCHEDULED" | "CLASS_CHANGED" | "CLASS_CANCELLED" | "STUDENT_ENROLLED";
   courseName: string;
   dayOfWeek: string;

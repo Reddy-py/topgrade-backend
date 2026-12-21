@@ -11,7 +11,7 @@ import { scopeStudentIds } from "../services/accessScope.js";
 
 const router = Router();
 
-export const inMemoryJoinRequests = new Map<string, any>();
+const inMemoryJoinRequests = new Map<string, any>();
 
 function mapEnrollmentRow(row: any): any {
   return {

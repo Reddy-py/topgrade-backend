@@ -60,7 +60,7 @@ async function findAuthUserIdByEmail(email: string): Promise<string | null> {
   return null;
 }
 
-export interface EnsuredLogin {
+interface EnsuredLogin {
   userId: string;
   created: boolean; // false = this email already had a login of the same role
   temporaryPassword?: string | undefined;

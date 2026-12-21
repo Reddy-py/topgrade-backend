@@ -14,7 +14,7 @@ import { isRealEmail } from "../constants/domains.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { inMemoryPaymentRequests } from "./paymentRequestService.js";
 
-export interface LowHoursCrossingRecord {
+interface LowHoursCrossingRecord {
   id: string;
   studentId: string;
   courseId: string;

@@ -30,7 +30,7 @@ const router = express.Router();
 export let inMemoryFeeStructureAudit: any[] = [];
 export const inMemoryCourses: any[] = [];
 
-export interface CourseScheduleSlot {
+interface CourseScheduleSlot {
   id: string;
   day: "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday";
   slot: string; // e.g. "09:00 AM - 10:30 AM"
@@ -40,7 +40,7 @@ export interface CourseScheduleSlot {
   teacherId?: string;
 }
 
-export interface CourseData {
+interface CourseData {
   id: string;
   course_code: string;
   name: string;
@@ -624,7 +624,7 @@ router.put("/:id/fee-structure", authenticateJwt, updateCourseFeeStructureHandle
 router.patch("/:id/fee-structure", authenticateJwt, updateCourseFeeStructureHandler);
 
 // GET: Course detail by ID or course code
-export const getCourseDetailHandler = async (req: express.Request, res: express.Response): Promise<any> => {
+const getCourseDetailHandler = async (req: express.Request, res: express.Response): Promise<any> => {
   const courseId = String(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id || "");
   if (!courseId) {
     return res.status(400).json({ success: false, message: "Course ID is required." });
@@ -1310,7 +1310,7 @@ router.put("/:id", editCourseHandler);
 router.post("/edit", editCourseHandler);
 
 // PUT: Update Course Weekly Schedule
-export const updateCourseScheduleHandler = async (req: express.Request, res: express.Response) => {
+const updateCourseScheduleHandler = async (req: express.Request, res: express.Response) => {
   const courseId = req.params.id;
   const { schedule } = req.body;
 
@@ -1358,7 +1358,7 @@ export const updateCourseScheduleHandler = async (req: express.Request, res: exp
 router.put("/:id/schedule", updateCourseScheduleHandler);
 
 // POST: Map or Unmap Teacher to Course
-export const mapTeacherHandler = async (req: express.Request, res: express.Response) => {
+const mapTeacherHandler = async (req: express.Request, res: express.Response) => {
   const courseId = req.params.id;
   const { teacherId, teacherName, action } = req.body;
 
@@ -1417,7 +1417,7 @@ export const mapTeacherHandler = async (req: express.Request, res: express.Respo
 router.post("/:id/map-teacher", mapTeacherHandler);
 
 // POST: Map or Unmap Student to Course
-export const mapStudentHandler = async (req: express.Request, res: express.Response) => {
+const mapStudentHandler = async (req: express.Request, res: express.Response) => {
   const courseId = req.params.id;
   const { studentId, studentName, action } = req.body;
 
@@ -1559,7 +1559,7 @@ export const deleteCourseHandler = async (req: express.Request, res: express.Res
 };
 
 // POST /archive: Archive course (Safe R7 preservation)
-export const archiveCourseHandler = async (req: express.Request, res: express.Response): Promise<any> => {
+const archiveCourseHandler = async (req: express.Request, res: express.Response): Promise<any> => {
   const courseId = String(req.params.id);
   const isUUID = (str?: any): boolean =>
     typeof str === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(str);

@@ -18,7 +18,7 @@ export const CANONICAL_GRADE_LEVELS = [
   "Grade 12",
 ] as const;
 
-export function parseGradeNumber(rawGrade: unknown): number | null {
+function parseGradeNumber(rawGrade: unknown): number | null {
   if (rawGrade === null || rawGrade === undefined) return null;
   const s = String(rawGrade).trim().toLowerCase();
   if (!s) return null;

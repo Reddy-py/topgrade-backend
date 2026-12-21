@@ -1,7 +1,7 @@
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 
-export interface AlertLogRecord {
+interface AlertLogRecord {
   id: string;
   triggerType: 
     | "UPCOMING_DUE_ALERT"
@@ -27,7 +27,7 @@ export interface AlertLogRecord {
   metadata?: Record<string, any> | undefined;
 }
 
-export interface AutomationWorkflowConfig {
+interface AutomationWorkflowConfig {
   id: string;
   name: string;
   triggerType: AlertLogRecord["triggerType"];
@@ -58,7 +58,7 @@ function mapAlertLogRow(row: any): AlertLogRecord {
 }
 
 // Pre-configured automated templates
-export const automationWorkflows: AutomationWorkflowConfig[] = [
+const automationWorkflows: AutomationWorkflowConfig[] = [
   {
     id: "auto-1",
     name: "Welcome & Onboarding Email",

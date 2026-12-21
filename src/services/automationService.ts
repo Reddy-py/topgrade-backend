@@ -25,8 +25,8 @@ export interface AutomationStatusSummary {
 
 // In-memory fallback stores for offline testing / sandbox
 export const inMemoryAutomationPreviews: AutomationPreviewRow[] = [];
-export const inMemoryAutomationClaims = new Set<string>();
-export const inMemoryBaselinesCaptured = new Set<string>();
+const inMemoryAutomationClaims = new Set<string>();
+const inMemoryBaselinesCaptured = new Set<string>();
 
 /**
  * Gets today's date in America/Chicago timezone as YYYY-MM-DD

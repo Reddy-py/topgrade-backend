@@ -9,7 +9,7 @@ import { getAllParentEmails } from "./eventEmailService.js";
 import { normEmail } from "./studentAccounts.js";
 import { inMemoryStudentStore, getAllStudentsRaw } from "./studentService.js";
 
-export interface EngagementScanResult {
+interface EngagementScanResult {
   welcomeWeek1: number;
   welcomeWeek2: number;
   welcomeWeek3: number;

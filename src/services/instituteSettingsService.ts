@@ -69,8 +69,8 @@ export type AutomationKey =
   | "bank_auto_confirm"
   | "bank_feed";
 
-export const DEFAULT_PROGRAM_TYPES = ["TUTORING", "AFTERSCHOOL"];
-export const DEFAULT_COURSE_CATEGORIES = [
+const DEFAULT_PROGRAM_TYPES = ["TUTORING", "AFTERSCHOOL"];
+const DEFAULT_COURSE_CATEGORIES = [
   "Coding",
   "Robotics",
   "3D Printing",
@@ -81,7 +81,7 @@ export const DEFAULT_COURSE_CATEGORIES = [
   "Other"
 ];
 
-export const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
+const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
   id: "default",
   institute_name: "Top Grade Learning",
   timezone: process.env.INSTITUTE_TIMEZONE || "America/Chicago",

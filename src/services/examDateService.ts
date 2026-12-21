@@ -5,7 +5,7 @@ import { isRealEmail } from "../constants/domains.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { getCachedInstituteSettings } from "./instituteSettingsService.js";
 
-export interface StudentExamDateRecord {
+interface StudentExamDateRecord {
   id?: string | undefined;
   studentId: string;
   courseId: string;

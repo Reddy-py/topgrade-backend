@@ -37,7 +37,7 @@ export function sanitizeCsvField(val: unknown): string {
   return str;
 }
 
-export interface BankTransactionRow {
+interface BankTransactionRow {
   id: string;
   bank_tx_id: string | null;
   transaction_date: string;
@@ -64,7 +64,7 @@ export interface BankCsvInputRow {
   rawData?: Record<string, unknown>;
 }
 
-export interface MatchSuggestion {
+interface MatchSuggestion {
   orderId: string;
   orderNumber: string;
   referenceCode: string;

@@ -238,7 +238,7 @@ export const createTeacherHandler = async (req: express.Request, res: express.Re
  * POST /api/teachers/:id/reset-password
  * Admin generates new unique temporary password for a faculty teacher.
  */
-export const adminResetTeacherPasswordHandler = async (req: AuthenticatedRequest, res: express.Response) => {
+const adminResetTeacherPasswordHandler = async (req: AuthenticatedRequest, res: express.Response) => {
   try {
     const teacherId = String(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id || req.body?.id || req.body?.email);
     if (!teacherId) {
@@ -425,7 +425,7 @@ export const updateTeacherHandler = async (req: express.Request, res: express.Re
 /**
  * Diffs changed teacher fields and sends TEACHER_UPDATED emails to Teacher (if real email) and Admin.
  */
-export async function notifyTeacherUpdated(
+async function notifyTeacherUpdated(
   beforeTeacher: Record<string, any> | null,
   afterTeacher: Record<string, any>,
   teacherKey: string

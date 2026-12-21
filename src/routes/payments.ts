@@ -33,7 +33,7 @@ import { rateLimit } from "../middleware/rateLimit.js";
 const router = Router();
 
 // TASK 18 PART 6: Payments on Hold (default false)
-export const PAYMENTS_ENABLED = process.env.PAYMENTS_ENABLED === "true";
+const PAYMENTS_ENABLED = process.env.PAYMENTS_ENABLED === "true";
 
 const fail = (res: Response, err: any, fallback = 500) =>
   res.status(err?.status || fallback).json({ success: false, message: err?.message || "Something went wrong." });

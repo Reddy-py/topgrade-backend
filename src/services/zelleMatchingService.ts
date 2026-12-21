@@ -13,7 +13,7 @@ import {
 } from "./paymentRequestService.js";
 import { inMemoryStudentStore } from "./studentService.js";
 
-export type MatchStatus =
+type MatchStatus =
   | "UNMATCHED"
   | "SUGGESTED"
   | "MATCHED_AUTO"
@@ -21,7 +21,7 @@ export type MatchStatus =
   | "IGNORED"
   | "FLAGGED";
 
-export interface BankTransactionRecord {
+interface BankTransactionRecord {
   id: string;
   source: "CSV" | "FEED";
   bankTxnId?: string | undefined;
@@ -42,7 +42,7 @@ export interface BankTransactionRecord {
   createdAt: string;
 }
 
-export interface PayerAliasRecord {
+interface PayerAliasRecord {
   id: string;
   parentId: string;
   aliasName: string;
@@ -50,7 +50,7 @@ export interface PayerAliasRecord {
   createdAt: string;
 }
 
-export interface BankFeedProvider {
+interface BankFeedProvider {
   name: string;
   listTransactions(since?: Date): Promise<BankTransactionRecord[]>;
   verifyWebhook(signature: string, payload: any): boolean;
@@ -58,19 +58,19 @@ export interface BankFeedProvider {
 
 // In-memory fallback stores for offline development and synthetic tests
 export const inMemoryBankTransactions: BankTransactionRecord[] = [];
-export const inMemoryPayerAliases: PayerAliasRecord[] = [];
+const inMemoryPayerAliases: PayerAliasRecord[] = [];
 
 /**
  * Normalizes an alias or counterparty name for matching (lowercase, alphanumeric only).
  */
-export function normalizeAliasName(name: string): string {
+function normalizeAliasName(name: string): string {
   return (name || "").toLowerCase().replace(/[^a-z0-9]/g, "").trim();
 }
 
 /**
  * Computes a unique deterministic hash for a bank transaction to prevent duplicates.
  */
-export function computeBankTransactionHash(params: {
+function computeBankTransactionHash(params: {
   bankTxnId?: string;
   postedDate: string;
   amountCents: number;

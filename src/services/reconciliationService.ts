@@ -1,6 +1,6 @@
 import { supabaseAdmin } from "../supabase.js";
 
-export interface ReconciliationDiscrepancy {
+interface ReconciliationDiscrepancy {
   walletId: string;
   studentId: string;
   courseId: string;
@@ -9,7 +9,7 @@ export interface ReconciliationDiscrepancy {
   difference: number;
 }
 
-export interface OrphanLedgerEntry {
+interface OrphanLedgerEntry {
   id: string;
   studentId: string;
   courseId?: string;
@@ -17,7 +17,7 @@ export interface OrphanLedgerEntry {
   reason?: string;
 }
 
-export interface ReconciliationResult {
+interface ReconciliationResult {
   healthy: boolean;
   totalWallets: number;
   totalLedgerEntries: number;

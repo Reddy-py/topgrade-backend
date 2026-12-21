@@ -11,7 +11,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const EXPORTS_DIR = path.resolve(REPO_ROOT, "../private-exports");
 
-export interface NeedsAttentionItem {
+interface NeedsAttentionItem {
   id: string;
   category: string;
   categoryLabel: string;

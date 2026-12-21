@@ -5,7 +5,7 @@ import { parseEnv } from "../utils/parseEnv.js";
  * Reads strictly from ADMIN_EMAIL (unifying SMTP sender & admin alert target).
  * Login-only legacy alias admin@topgrade.edu must NEVER receive email.
  */
-export const DEFAULT_ADMIN_EMAIL = "tglbiz101@gmail.com";
+const DEFAULT_ADMIN_EMAIL = "tglbiz101@gmail.com";
 
 export function getPrimaryAdminEmail(): string {
   const configured =

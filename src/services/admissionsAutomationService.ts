@@ -16,7 +16,7 @@ import { inMemoryLowHoursCrossings } from "./lowHoursAutomationService.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { isRealEmail } from "../constants/domains.js";
 
-export interface TrialBookingRecord {
+interface TrialBookingRecord {
   id: string;
   scheduleId: string;
   courseId: string;
@@ -35,7 +35,7 @@ export interface TrialBookingRecord {
   updatedAt: string;
 }
 
-export interface WaitlistEntryRecord {
+interface WaitlistEntryRecord {
   id: string;
   scheduleId: string;
   studentId: string;

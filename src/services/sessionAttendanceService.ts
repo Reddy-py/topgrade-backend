@@ -31,13 +31,13 @@ export interface ClassSessionQRRecord {
   createdAt: string;
 }
 
-export interface StudentSelfScanInput {
+interface StudentSelfScanInput {
   studentId: string;
   qrToken: string;
   customScanTimeIso?: string | undefined;
 }
 
-export interface TeacherSessionSubmitInput {
+interface TeacherSessionSubmitInput {
   classSessionId: string;
   teacherId?: string | undefined;
   date?: string | undefined;

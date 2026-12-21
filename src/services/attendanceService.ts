@@ -8,21 +8,19 @@ import { instituteNow } from "./instituteTime.js";
 import { studentContactEmails } from "./studentNotices.js";
 import { isRealEmail } from "../constants/domains.js";
 
-export type { AttendanceRecord, AttendanceStatusEnum, ScanMethodEnum };
-
-export interface QrScanInput {
+interface QrScanInput {
   studentQrCode: string; // the student's ID code, e.g. "TG-STU-2026-3632"
   courseId?: string | undefined;
   scanMethod?: ScanMethodEnum | undefined;
 }
 
-export interface BatchAttendanceInput {
+interface BatchAttendanceInput {
   courseId: string;
   date: string;
   entries: Array<{ studentId: string; studentName?: string; status: AttendanceStatusEnum; notes?: string | undefined }>;
 }
 
-export interface TokenOutcome {
+interface TokenOutcome {
   remaining?: number | undefined;
   owed: boolean;
   low: boolean;

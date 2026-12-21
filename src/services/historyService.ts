@@ -6,7 +6,7 @@ import { getCachedInstituteSettings } from "./instituteSettingsService.js";
 import { getTemplate } from "./emailTemplateService.js";
 import ExcelJS from "exceljs";
 
-export interface TutoringPastRecord {
+interface TutoringPastRecord {
   id: string;
   studentId: string;
   studentName: string;
@@ -24,7 +24,7 @@ export interface TutoringPastRecord {
   completionDate: string;
 }
 
-export interface AfterschoolPastRecord {
+interface AfterschoolPastRecord {
   id: string;
   studentId: string;
   studentName: string;
@@ -41,7 +41,7 @@ export interface AfterschoolPastRecord {
   endDate: string;
 }
 
-export interface StudentLifecycleEvent {
+interface StudentLifecycleEvent {
   id: string;
   studentId: string;
   studentName: string;
@@ -53,7 +53,7 @@ export interface StudentLifecycleEvent {
   actor: string;
 }
 
-export interface RetentionStudentItem {
+interface RetentionStudentItem {
   studentId: string;
   studentName: string;
   studentCode: string;
@@ -73,7 +73,7 @@ export interface RetentionStudentItem {
   inviteCooldown?: { eligible: boolean; status: string };
 }
 
-export interface RetentionListResult {
+interface RetentionListResult {
   total: number;
   grouped: {
     days30: RetentionStudentItem[];

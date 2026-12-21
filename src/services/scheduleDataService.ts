@@ -3,7 +3,7 @@ import { getLocationById } from "./locationService.js";
 import { ScheduleSlotService, cstDateTimeToUtc } from "./scheduleSlotService.js";
 import { getNextDayOfWeekDateStr } from "./instituteTime.js";
 
-export interface ScheduleStudent {
+interface ScheduleStudent {
   id: string;
   schedule_id: string;
   student_id: string;
@@ -47,7 +47,7 @@ export interface ScheduleSlot {
   updated_at?: string;
 }
 
-export interface TeacherAvailability {
+interface TeacherAvailability {
   id: string;
   teacher_id: string;
   day_of_week: string;
@@ -57,7 +57,7 @@ export interface TeacherAvailability {
   created_at?: string;
 }
 
-export interface StudentHistoryItem {
+interface StudentHistoryItem {
   id: string;
   student_id: string;
   student_name?: string;
@@ -117,7 +117,7 @@ export function getSlotDurationMinutes(startTime: string, endTime: string): numb
   return e - s;
 }
 
-export function formatMinutesToTime(minutes: number): string {
+function formatMinutesToTime(minutes: number): string {
   let h = Math.floor(minutes / 60) % 24;
   const m = minutes % 60;
   const period = h >= 12 ? "PM" : "AM";

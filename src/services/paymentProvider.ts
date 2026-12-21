@@ -8,9 +8,9 @@
 import { getCachedInstituteSettings } from "./instituteSettingsService.js";
 import { isStripeConfigured, getStripeMode, isStripeWebhookConfigured } from "./stripeService.js";
 
-export type PaymentMethodCode = "STRIPE_CARD" | "ZELLE";
+type PaymentMethodCode = "STRIPE_CARD" | "ZELLE";
 
-export interface PaymentMethodDescriptor {
+interface PaymentMethodDescriptor {
   code: PaymentMethodCode;
   name: string;
   badge: string;
@@ -20,7 +20,7 @@ export interface PaymentMethodDescriptor {
   enabled: boolean;
 }
 
-export interface PaymentProvider {
+interface PaymentProvider {
   readonly code: PaymentMethodCode;
   readonly displayName: string;
   readonly isAutomated: boolean;

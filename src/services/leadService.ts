@@ -1,12 +1,12 @@
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 
-export type LeadSourceType = "WEBSITE" | "META" | "GOOGLE_ADS" | "MANUAL";
-export type LeadStatusType = "PENDING" | "CONTACTED" | "CONVERTED" | "INACTIVE_ARCHIVED";
-export type InteractionTypeEnum = "CALL" | "EMAIL" | "MEETING" | "NOTE";
-export type InteractionOutcomeEnum = "INTERESTED" | "CALLBACK_REQUESTED" | "NOT_INTERESTED" | "NO_ANSWER";
+type LeadSourceType = "WEBSITE" | "META" | "GOOGLE_ADS" | "MANUAL";
+type LeadStatusType = "PENDING" | "CONTACTED" | "CONVERTED" | "INACTIVE_ARCHIVED";
+type InteractionTypeEnum = "CALL" | "EMAIL" | "MEETING" | "NOTE";
+type InteractionOutcomeEnum = "INTERESTED" | "CALLBACK_REQUESTED" | "NOT_INTERESTED" | "NO_ANSWER";
 
-export interface IngestLeadPayload {
+interface IngestLeadPayload {
   fullName: string;
   email: string;
   phone: string;
@@ -17,7 +17,7 @@ export interface IngestLeadPayload {
   parentName?: string;
 }
 
-export interface LeadInteractionInput {
+interface LeadInteractionInput {
   leadId: string;
   counselorId?: string;
   interactionType: InteractionTypeEnum;
@@ -26,7 +26,7 @@ export interface LeadInteractionInput {
   scheduledFollowUpAt?: string;
 }
 
-export interface LeadRecord {
+interface LeadRecord {
   id: string;
   source: LeadSourceType;
   fullName: string;
@@ -49,7 +49,7 @@ export interface LeadRecord {
   interactions?: LeadInteractionRecord[];
 }
 
-export interface LeadInteractionRecord {
+interface LeadInteractionRecord {
   id: string;
   leadId: string;
   counselorId?: string;

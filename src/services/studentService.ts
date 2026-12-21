@@ -84,7 +84,7 @@ export function computeStudentProfileCompleteness(student: {
   };
 }
 
-export interface CourseAllocation {
+interface CourseAllocation {
   courseName: string;
   duration: string; // e.g. "1 Hr Session", "3 Months", "6 Months", "1 Year"
 }
@@ -165,7 +165,7 @@ export interface StudentDossier {
 /**
  * Calculates exact age in years from a Date of Birth string or Date object.
  */
-export function calculateAgeFromDOB(dob: Date | string): number {
+function calculateAgeFromDOB(dob: Date | string): number {
   if (!dob) return 0;
   const birthDate = new Date(dob);
   if (isNaN(birthDate.getTime())) return 0;
@@ -251,7 +251,7 @@ let cachedWalletMap = new Map<string, number>();
 let cachedAttendanceCountMap = new Map<string, number>();
 let cachedLocations: string[] = [];
 
-export interface StudentFilterParams {
+interface StudentFilterParams {
   page?: number | undefined;
   limit?: number | undefined;
   search?: string | undefined;

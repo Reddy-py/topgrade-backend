@@ -8,9 +8,9 @@ import {
 import { courseMatchesStudentGrade } from "../utils/courseEligibility.js";
 import { inMemoryStudentStore } from "./studentService.js";
 
-export type CourseRegistrationStatus = "PENDING" | "ACCEPTED" | "APPROVED" | "REJECTED";
+type CourseRegistrationStatus = "PENDING" | "ACCEPTED" | "APPROVED" | "REJECTED";
 
-export interface CourseRegistrationRecord {
+interface CourseRegistrationRecord {
   id: string;
   student_id: string;
   student_name?: string;
@@ -34,11 +34,11 @@ export const inMemoryCourseRegistrations: CourseRegistrationRecord[] = [];
  * Safety floor policy (adjustable later): after a course registration request is declined,
  * enforce a per-student-per-course cooldown before re-requesting the same course.
  */
-export const COURSE_REJECTION_COOLDOWN_HOURS = Math.max(
+const COURSE_REJECTION_COOLDOWN_HOURS = Math.max(
   1,
   Number(process.env.COURSE_REJECTION_COOLDOWN_HOURS || 24)
 );
-export const COURSE_REJECTION_COOLDOWN_MS = COURSE_REJECTION_COOLDOWN_HOURS * 60 * 60 * 1000;
+const COURSE_REJECTION_COOLDOWN_MS = COURSE_REJECTION_COOLDOWN_HOURS * 60 * 60 * 1000;
 
 export function isAcceptedCourseStatus(status: string | undefined | null): boolean {
   const s = String(status || "").toUpperCase();

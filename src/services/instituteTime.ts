@@ -11,7 +11,7 @@ export const instituteTimezone = (): string => {
   return settings.timezone || process.env.INSTITUTE_TIMEZONE || "America/Chicago";
 };
 
-export interface InstituteNow {
+interface InstituteNow {
   dateStr: string; // YYYY-MM-DD in the institute's time zone
   year: number;
   month: number;   // 1-12

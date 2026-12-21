@@ -8,7 +8,6 @@ import { logEmail, statusFromDispatch } from "./emailLog.js";
 import { instituteToday } from "./instituteTime.js";
 import { isPlaceholderEmail, isRealEmail } from "../constants/domains.js";
 import { getPrimaryAdminEmail, getSmtpSenderEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
-export { emailFooter } from "./instituteSettingsService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,7 +15,7 @@ const backendEnvPath = path.resolve(__dirname, "../../.env");
 dotenv.config({ path: backendEnvPath });
 dotenv.config();
 
-export interface NotificationPayload {
+interface NotificationPayload {
   escapeMessage?: boolean;
   recipients: Array<{
     role: "STUDENT" | "PARENT" | "TEACHER" | "ADMIN";
@@ -37,7 +36,7 @@ export interface NotificationPayload {
   }> | undefined;
 }
 
-export function htmlToPlainText(html: string): string {
+function htmlToPlainText(html: string): string {
   return html
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")

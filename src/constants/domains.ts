@@ -12,7 +12,7 @@
 
 export const PLACEHOLDER_DOMAIN = "placeholder.invalid";
 
-export const KNOWN_PLACEHOLDER_DOMAINS = [
+const KNOWN_PLACEHOLDER_DOMAINS = [
   PLACEHOLDER_DOMAIN,
   "placeholder.example.com",
   "topgrade.edu" // legacy placeholder domain
@@ -51,7 +51,7 @@ export function displayEmail(email: unknown): string {
   return isPlaceholderEmail(clean) ? "" : clean;
 }
 
-export function slugifyName(name: string): string {
+function slugifyName(name: string): string {
   const slug = name
     .toLowerCase()
     .trim()

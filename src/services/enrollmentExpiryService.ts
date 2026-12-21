@@ -2,7 +2,7 @@ import { supabaseAdmin } from "../supabase.js";
 import { ScheduleDataService } from "./scheduleDataService.js";
 import { instituteToday } from "./instituteTime.js";
 
-export interface ExpiryJobResult {
+interface ExpiryJobResult {
   claimed: boolean;
   expiredCount: number;
   expiredEnrollments: Array<{

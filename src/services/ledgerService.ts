@@ -1,4 +1,4 @@
-export interface InvoiceCreationInput {
+interface InvoiceCreationInput {
   studentId: string;
   studentName: string;
   grossAmount: number;
@@ -6,7 +6,7 @@ export interface InvoiceCreationInput {
   dueDate: string;
 }
 
-export interface PaymentProcessingInput {
+interface PaymentProcessingInput {
   invoiceId: string;
   amountPaid: number;
   paymentMethod: "CREDIT_CARD" | "CASH" | "BANK_TRANSFER" | "CHECK" | "ZELLE";

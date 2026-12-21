@@ -6,9 +6,9 @@ import { generateSequentialCode } from "../utils/idGenerator.js";
 import { isStudentAcceptedForCourse } from "./courseRegistrationService.js";
 import { sendScheduleClassEvent } from "./eventEmailService.js";
 
-export const inMemoryScheduleStore: any[] = [];
+const inMemoryScheduleStore: any[] = [];
 
-export interface ScheduleSlotDto {
+interface ScheduleSlotDto {
   id: string;
   course_id: string;
   course_name: string;
@@ -47,7 +47,7 @@ export interface ScheduleSlotDto {
   updated_at: string;
 }
 
-export interface CreateSlotPayload {
+interface CreateSlotPayload {
   course_id: string;
   course_name?: string;
   teacher_id?: string;
@@ -150,7 +150,7 @@ function addDaysToIsoDate(isoDate: string, days: number): string {
  * Computes the next strictly-future weekly session occurrence for a recurring schedule slot
  * in institute timezone (America/Chicago). Respects slot.start_at when scheduled in the future.
  */
-export function getNextSessionOccurrenceUtc(
+function getNextSessionOccurrenceUtc(
   slot: any,
   fromUtc: Date = new Date()
 ): { sessionDate: string; startAtUtc: Date } {

@@ -17,7 +17,7 @@ export const tokenCurrency = (): string => (process.env.TOKEN_CURRENCY || "usd")
 export const MAX_TOKENS_PER_ORDER = Number(process.env.MAX_TOKENS_PER_ORDER || 100);
 export const LOW_TOKEN_LIMIT = 2;
 
-export type LedgerReason = "PURCHASE" | "MANUAL_CREDIT" | "CLASS_ATTENDED" | "ADJUSTMENT" | "REFUND";
+type LedgerReason = "PURCHASE" | "MANUAL_CREDIT" | "CLASS_ATTENDED" | "ADJUSTMENT" | "REFUND";
 
 export interface CourseInfo {
   id: string;
@@ -293,7 +293,7 @@ export async function refundAttendanceToken(p: {
 }
 
 // ------------------------------------------------------------------ balances
-export interface WalletView {
+interface WalletView {
   studentId: string; courseId: string; courseName: string; pricePerToken: number;
   balance: number; totalPurchased: number; totalUsed: number; low: boolean; owed: boolean;
 }

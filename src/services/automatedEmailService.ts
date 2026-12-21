@@ -250,7 +250,7 @@ export async function sendExamGoodLuckWishes(student: StudentDossier, examDate: 
   }
 }
 
-export function parseDobMonthAndDay(dobStr?: string): { month: number; day: number } | null {
+function parseDobMonthAndDay(dobStr?: string): { month: number; day: number } | null {
   if (!dobStr || typeof dobStr !== "string") return null;
   const clean = dobStr.trim();
   if (!clean) return null;
@@ -317,7 +317,7 @@ function buildTeacherBirthdayHtml(teacherName: string): string {
 /**
  * Dispatches an automated birthday email to a teacher. Once per teacher per day.
  */
-export async function sendTeacherBirthdayGreetings(teacher: { id: string; name: string; email: string; phone?: string }): Promise<boolean> {
+async function sendTeacherBirthdayGreetings(teacher: { id: string; name: string; email: string; phone?: string }): Promise<boolean> {
   if (!teacher.email || !teacher.id) return false;
   const { dateStr } = instituteNow();
   const subject = `🎂 Happy Birthday, ${teacher.name}! Warmest Wishes from Top Grade Learning 🎉`;

@@ -22,7 +22,7 @@ export interface CoursePricingInput {
   duration?: string | null | undefined;
 }
 
-export interface EnrollmentQuote {
+interface EnrollmentQuote {
   plan: EnrollmentPlan;
   hours_total: number;
   quoted_amount: number; // rounded to 2 decimal places (cents)

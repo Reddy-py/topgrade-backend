@@ -12,7 +12,7 @@ import { isRealEmail } from "../constants/domains.js";
 
 export type PaymentRequestKind = "PACKAGE" | "HOURS_TOPUP" | "CUSTOM";
 
-export type PaymentRequestStatus =
+type PaymentRequestStatus =
   | "OPEN"
   | "CLAIMED"
   | "PAID"
@@ -21,7 +21,7 @@ export type PaymentRequestStatus =
   | "CANCELLED"
   | "OVERDUE";
 
-export type ConfirmationSource = "ADMIN_MANUAL" | "BANK_FILE" | "BANK_FEED";
+type ConfirmationSource = "ADMIN_MANUAL" | "BANK_FILE" | "BANK_FEED";
 
 export interface PaymentRequestRecord {
   id: string;
@@ -66,7 +66,7 @@ export const inMemoryPaymentRequests: PaymentRequestRecord[] = [];
  * Generates an uppercase 6-character alphanumeric reference code formatted as TG-XXXXXX.
  * Excludes ambiguous visual characters (0, O, 1, I).
  */
-export function generatePaymentReferenceCode(): string {
+function generatePaymentReferenceCode(): string {
   const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
   let code = "";
   for (let i = 0; i < 6; i++) {

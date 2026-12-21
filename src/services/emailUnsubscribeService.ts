@@ -6,7 +6,7 @@ import { normEmail } from "./studentAccounts.js";
 const UNSUB_SECRET = process.env.UNSUBSCRIBE_SECRET || process.env.JWT_SECRET || "topgrade-unsub-secret-key-2026";
 const frontendUrl = (): string => (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/+$/, "");
 
-export interface CanSpamVerification {
+interface CanSpamVerification {
   allowed: boolean;
   instituteAddress: string;
   reason?: string;

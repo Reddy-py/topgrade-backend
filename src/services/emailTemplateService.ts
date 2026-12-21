@@ -3,7 +3,7 @@ import { escapeHtml, dispatchMultiChannelNotification } from "./notificationServ
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
 import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 
-export interface EmailTemplateRow {
+interface EmailTemplateRow {
   key: string;
   name: string;
   audience: string;
@@ -399,7 +399,7 @@ let cachedTemplates: Map<string, EmailTemplateRow> = new Map(
 let lastCacheRefresh = 0;
 const CACHE_TTL_MS = 60 * 1000;
 
-export async function refreshTemplatesCache(): Promise<Map<string, EmailTemplateRow>> {
+async function refreshTemplatesCache(): Promise<Map<string, EmailTemplateRow>> {
   try {
     const { data, error } = await supabaseAdmin.from("email_templates").select("*");
     if (!error && data && data.length > 0) {
@@ -471,7 +471,7 @@ export async function updateTemplate(
  * Values are HTML-escaped by default to prevent XSS. Variables named with '_html'
  * or explicitly marked safe are allowed raw HTML.
  */
-export function renderString(
+function renderString(
   templateStr: string,
   variables: Record<string, any>
 ): string {
@@ -488,7 +488,7 @@ export function renderString(
   });
 }
 
-export interface RenderedEmail {
+interface RenderedEmail {
   key: string;
   enabled: boolean;
   subject: string;

@@ -1,7 +1,7 @@
 import { supabaseAdmin } from "../supabase.js";
 import { getAllStudentsRaw, inMemoryStudentStore } from "./studentService.js";
 
-export interface StudentPerformanceData {
+interface StudentPerformanceData {
   studentId: string;
   studentName: string;
   studentCode: string;
@@ -30,7 +30,7 @@ export interface StudentPerformanceData {
   }>;
 }
 
-export interface TeacherPerformanceData {
+interface TeacherPerformanceData {
   teacherId: string;
   teacherName: string;
   teacherCode: string;

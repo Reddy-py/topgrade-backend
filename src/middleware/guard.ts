@@ -3,7 +3,7 @@ import { authenticateJwt, type AuthenticatedRequest } from "./auth.js";
 import { authorizePermission } from "./authorize.js";
 import type { PermissionString } from "../constants/rolePermissions.js";
 
-export interface GuardOverride {
+interface GuardOverride {
   method: string;            // "GET", "POST", ... or "*"
   path: RegExp;              // tested against req.path (relative to the mount point)
   permission: PermissionString | "PUBLIC";

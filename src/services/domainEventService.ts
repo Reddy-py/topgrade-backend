@@ -3,7 +3,7 @@ import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
 import { ScheduleDataService } from "./scheduleDataService.js";
 
-export type DomainEventType =
+type DomainEventType =
   | "slot.created"
   | "slot.updated"
   | "slot.cancelled"
@@ -37,14 +37,14 @@ export type DomainEventType =
   | "parent.updated"
   | "announcement.created";
 
-export interface DomainEventPayload<T = any> {
+interface DomainEventPayload<T = any> {
   type: DomainEventType;
   entity: string;
   entity_id: string;
   payload: T;
 }
 
-export interface DomainEventRecord {
+interface DomainEventRecord {
   id: string;
   type: DomainEventType;
   entity: string;
