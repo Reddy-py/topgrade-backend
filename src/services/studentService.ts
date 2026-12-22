@@ -1075,6 +1075,7 @@ export async function createStudentService(payload: Partial<StudentDossier>) {
     guardian: newStudent.guardianName || null,
     father_phone: cleanParentPhones[0] || null,
     parent_emails: cleanParentEmails.map(e => e.trim().toLowerCase()),
+    grade: newStudent.grade || null,
     nationality: sbNationality,
     address: sbAddress,
     alternate_address: newStudent.studentAddress || newStudent.alternateAddress || "",
@@ -1094,8 +1095,8 @@ export async function createStudentService(payload: Partial<StudentDossier>) {
     .select("id")
     .single();
 
-  if (insertErr && (insertErr.message.includes("program_type") || insertErr.message.includes("notes"))) {
-    const { program_type: _pt, notes: _nt, ...fallbackRow } = studentRow;
+  if (insertErr && (insertErr.message.includes("program_type") || insertErr.message.includes("notes") || insertErr.message.includes("grade"))) {
+    const { program_type: _pt, notes: _nt, grade: _gr, ...fallbackRow } = studentRow;
     const retry = await supabaseAdmin.from("students").insert(fallbackRow).select("id").single();
     insertedRow = retry.data;
     insertErr = retry.error;
@@ -1521,6 +1522,7 @@ export async function updateStudentService(id: string, payload: Partial<StudentD
       guardian: updated.guardianName || null,
       father_phone: (updated.parentPhones && updated.parentPhones[0]) || updated.primaryMobile || null,
       parent_emails: (updated.parentEmails || []).map((e: string) => e.trim().toLowerCase()),
+      grade: updated.grade || null,
       nationality: sbNationality,
       address: sbAddress,
       alternate_address: updated.studentAddress || updated.alternateAddress || "",
@@ -1540,6 +1542,7 @@ export async function updateStudentService(id: string, payload: Partial<StudentD
       // 1. Resilient update to students table with automatic schema error recovery
       let currentFields = { ...updateFields };
       let updateSucceeded = false;
+      let gradeColumnMissing = false;
 
       for (let attempt = 0; attempt < 3; attempt++) {
         let updateQuery = targetIdToUpdate
@@ -1566,6 +1569,7 @@ export async function updateStudentService(id: string, payload: Partial<StudentD
 
         const matchCol = sbErr.message.match(/column "?(\w+)"? of relation "students"|'(\w+)' column of 'students'/i);
         const badCol = matchCol ? (matchCol[1] || matchCol[2]) : null;
+        if (badCol === "grade") gradeColumnMissing = true;
         if (badCol && currentFields[badCol] !== undefined) {
           delete currentFields[badCol];
         }
@@ -1573,13 +1577,14 @@ export async function updateStudentService(id: string, payload: Partial<StudentD
 
       // If full row update encountered strict schema issues, ensure core name & demographics are definitely updated
       if (!updateSucceeded) {
-        const coreFields = {
+        const coreFields: Record<string, any> = {
           name: updated.fullName,
           gender: updated.gender || "Male",
           dob: updated.dob || null,
           phone: updated.primaryMobile || null,
           email: updated.email || null,
           address: sbAddress,
+          ...(gradeColumnMissing ? {} : { grade: updated.grade || null }),
           nationality: sbNationality,
           medical_notes: updated.examDate ? `EXAM_DATE:${updated.examDate}` : null
         };

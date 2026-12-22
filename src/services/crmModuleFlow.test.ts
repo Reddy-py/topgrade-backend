@@ -7,7 +7,9 @@ import { statsFor } from "./attendanceRepo.js";
 import { markAttendance } from "./attendanceService.js";
 import {
   computeStudentProfileCompleteness,
+  getStudentsService,
   inMemoryStudentStore,
+  resolveStudent,
   toggleStudentStatusService,
   updateStudentService
 } from "./studentService.js";
@@ -761,8 +763,17 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
       status: "ACTIVE"
     });
 
-    // (a) Edit 1 field via updateStudentService -> triggers STUDENT_UPDATED to student + parent + admin & emits student.updated
-    await updateStudentService(stuEditId, { school: "Edison Preparatory" });
+    // (a) Edit 1 field + grade via updateStudentService -> persists students.grade + triggers STUDENT_UPDATED to student + parent + admin & emits student.updated
+    await updateStudentService(stuEditId, { school: "Edison Preparatory", grade: "Grade 9" });
+
+    const persistedEditRow = tables.students!.find((s) => s.id === stuEditId);
+    assert.equal(persistedEditRow?.grade, "Grade 9", "updateStudentService must persist updated grade to students.grade");
+    assert.equal(persistedEditRow?.nationality, "Grade 9", "updateStudentService must keep students.nationality synced");
+    const resolvedAfterEdit = await resolveStudent(stuEditId);
+    assert.equal(resolvedAfterEdit?.grade, "Grade 9", "resolveStudent must return the updated grade immediately");
+    const listAfterEdit = await getStudentsService({ currentUser: { role: "ADMIN", email: "tglbiz101@gmail.com" } });
+    const listedStudent = listAfterEdit.data.find((s: any) => s.id === stuEditId);
+    assert.equal(listedStudent?.grade, "Grade 9", "getStudentsService must return the updated grade without reverting");
 
     const stuEditLog = tables.email_log!.find((l) => l.kind === "STUDENT_UPDATED" && l.subject_key === stuEditId);
     assert.ok(stuEditLog, "STUDENT_UPDATED email_log entry must be created");
