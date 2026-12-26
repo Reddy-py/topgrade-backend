@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { supabaseAdmin } from "../supabase.js";
 import { dispatchMultiChannelNotification } from "./notificationService.js";
+import { markPasswordResetCompletedForUser } from "./passwordResetRequestService.js";
 import { isRealEmail } from "../constants/domains.js";
 import { parseEnv } from "../utils/parseEnv.js";
 import { invalidateProfileCache } from "../middleware/auth.js";
@@ -317,6 +318,8 @@ export async function changeUserPassword(params: {
       updated_at: new Date().toISOString()
     })
     .eq("id", profile.id);
+
+  await markPasswordResetCompletedForUser(profile.id);
 
   invalidateProfileCache(profile.id);
 

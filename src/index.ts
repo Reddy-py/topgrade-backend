@@ -35,6 +35,7 @@ import tokensRouter from "./routes/tokens.js";
 import parentsRouter from "./routes/parents.js";
 import paymentRequestsRouter from "./routes/paymentRequests.js";
 import feeDuesRouter from "./routes/feeDues.js";
+import passwordResetsRouter from "./routes/passwordResets.js";
 import { TimedEmailScheduler } from "./services/timedEmailScheduler.js";
 import { initializeAutomatedEmailScheduler } from "./services/automatedEmailService.js";
 import { ScheduleSlotService } from "./services/scheduleSlotService.js";
@@ -246,6 +247,9 @@ app.use("/api/auth", authLoginRouter);
 
 // Standalone change-password endpoint accessible during forced password change
 app.post("/api/auth/change-password", changePasswordHandler);
+
+// Admin-approved password reset workflow (Teacher / Parent / Student -> tglbiz101@gmail.com)
+app.use("/api/password-resets", passwordResetsRouter);
 
 // Step 5: Bulk admin action 'Send secure login link' for selected parents and students with a real email
 app.post("/api/auth/bulk-send-secure-login-links", authenticateJwt, authorizePermission("users.create"), async (req, res) => {

@@ -78,6 +78,27 @@ export const changePasswordHandler = async (req: express.Request, res: express.R
  */
 export const requestPasswordResetHandler = async (req: express.Request, res: express.Response) => {
   try {
+    const loggedIn = (req as AuthenticatedRequest).user;
+    if (loggedIn) {
+      const { createPasswordResetRequest } = await import("../services/passwordResetRequestService.js");
+      const protocol = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
+      const host = req.get("host");
+      const actionBaseUrl =
+        process.env.BACKEND_PUBLIC_URL ||
+        process.env.RENDER_EXTERNAL_URL ||
+        (host ? `${protocol}://${host}` : undefined);
+      const outcome = await createPasswordResetRequest({
+        userId: loggedIn.id,
+        role: loggedIn.role,
+        email: loggedIn.email || "",
+        fullName: req.body?.studentName || loggedIn.metadata?.full_name || loggedIn.email || undefined,
+        userCode: req.body?.studentCode || req.body?.userCode || undefined,
+        reason: req.body?.reason || undefined,
+        actionBaseUrl
+      });
+      res.status(outcome.statusCode).json({ success: outcome.ok, message: outcome.message, ...(outcome.request ? { data: outcome.request } : {}) });
+      return;
+    }
     const { studentId, email, studentName } = req.body;
     const result = await requestPasswordResetService({ studentId, email, studentName });
     res.status(200).json(result);
