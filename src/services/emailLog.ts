@@ -1,5 +1,5 @@
 import { supabaseAdmin } from "../supabase.js";
-import { dispatchMultiChannelNotification, type DispatchResult } from "./notificationService.js";
+import { dispatchMultiChannelNotification, isSafeTestEmailOverrideActive, type DispatchResult } from "./notificationService.js";
 
 export type EmailKind =
   | "NEW_STUDENT_REGISTERED"
@@ -79,6 +79,22 @@ function generateId(): string {
 const inMemoryLogs: EmailLogRow[] = [];
 const inMemoryClaims = new Map<string, { id: string; expiresAt: number; status: EmailStatus }>();
 
+/** Clears in-memory email_log / claim state (used by unit tests to simulate process restart). */
+export function clearEmailLogInMemoryStateForTests(): void {
+  inMemoryLogs.length = 0;
+  inMemoryClaims.clear();
+}
+
+function isMissingEmailLogColumnError(error: any): boolean {
+  const msg = String(error?.message || "");
+  return (
+    msg.includes("retry_count") ||
+    msg.includes("next_retry_at") ||
+    msg.includes("body_preview") ||
+    msg.includes("metadata")
+  );
+}
+
 /**
  * For once-a-day timed emails: reserves "this email, about this person, on this day".
  * Returns the log id when allowed to send, or null if already sent or successfully claimed.
@@ -92,7 +108,10 @@ export async function claimEmail(
   bodyPreview = "",
   metadata: Record<string, any> = {}
 ): Promise<string | null> {
-  const claimKey = `${kind}:${subjectKey}:${sendDate}`;
+  const isTestOverride = isSafeTestEmailOverrideActive();
+  const effectiveSubjectKey = isTestOverride ? `safe-test:${subjectKey}` : subjectKey;
+  const effectiveMetadata = isTestOverride ? { ...metadata, safeTestOverride: true } : metadata;
+  const claimKey = `${kind}:${effectiveSubjectKey}:${sendDate}`;
   const now = Date.now();
 
   // 1. Check in-memory claim lock first
@@ -106,6 +125,52 @@ export async function claimEmail(
     }
   }
 
+  // 1b. Check DB directly before inserting so restarts never duplicate scheduled kinds
+  //     (even if a partial unique index is missing or not yet applied).
+  try {
+    const { data: existingBefore } = await supabaseAdmin
+      .from("email_log")
+      .select("id, status, updated_at")
+      .eq("kind", kind)
+      .eq("subject_key", effectiveSubjectKey)
+      .eq("send_date", sendDate)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (existingBefore) {
+      const stuck =
+        existingBefore.status === "sending" &&
+        now - new Date(existingBefore.updated_at as string).getTime() > STUCK_AFTER_MS;
+      if (existingBefore.status !== "failed" && !stuck) {
+        inMemoryClaims.set(claimKey, {
+          id: existingBefore.id as string,
+          expiresAt: now + STUCK_AFTER_MS,
+          status: existingBefore.status as EmailStatus
+        });
+        return null;
+      }
+      if (existingBefore.status === "failed" || stuck) {
+        const { data: reclaimed } = await supabaseAdmin
+          .from("email_log")
+          .update({ status: "sending", updated_at: new Date().toISOString() })
+          .eq("id", existingBefore.id)
+          .select("id")
+          .maybeSingle();
+        if (reclaimed) {
+          inMemoryClaims.set(claimKey, {
+            id: reclaimed.id as string,
+            expiresAt: now + STUCK_AFTER_MS,
+            status: "sending"
+          });
+          return reclaimed.id as string;
+        }
+      }
+    }
+  } catch (preErr: any) {
+    console.warn("Notice pre-checking claimEmail in DB:", preErr?.message);
+  }
+
   const newId = generateId();
   let dbClaimId: string | null = null;
 
@@ -116,13 +181,13 @@ export async function claimEmail(
       .insert({
         id: newId,
         kind,
-        subject_key: subjectKey,
+        subject_key: effectiveSubjectKey,
         send_date: sendDate,
         recipients,
         subject,
         status: "sending",
         body_preview: bodyPreview.slice(0, 500),
-        metadata,
+        metadata: effectiveMetadata,
         retry_count: 0
       })
       .select("id")
@@ -130,14 +195,14 @@ export async function claimEmail(
 
     if (!error && data) {
       dbClaimId = data.id as string;
-    } else if (error?.message?.includes("retry_count")) {
-      // Baseline table fallback
+    } else if (isMissingEmailLogColumnError(error)) {
+      // Baseline table fallback (when retry_count/next_retry_at/body_preview/metadata are not yet added)
       const { data: bData } = await supabaseAdmin
         .from("email_log")
         .insert({
           id: newId,
           kind,
-          subject_key: subjectKey,
+          subject_key: effectiveSubjectKey,
           send_date: sendDate,
           recipients,
           subject,
@@ -152,7 +217,7 @@ export async function claimEmail(
         .from("email_log")
         .select("id, status, updated_at")
         .eq("kind", kind)
-        .eq("subject_key", subjectKey)
+        .eq("subject_key", effectiveSubjectKey)
         .eq("send_date", sendDate)
         .maybeSingle();
 
@@ -245,7 +310,13 @@ export async function finishEmail(
       patch.retry_count = retryCount;
       patch.next_retry_at = nextRetry;
     }
-    await supabaseAdmin.from("email_log").update(patch).eq("id", id);
+    const { error: updErr } = await supabaseAdmin.from("email_log").update(patch).eq("id", id);
+    if (updErr && isMissingEmailLogColumnError(updErr)) {
+      await supabaseAdmin
+        .from("email_log")
+        .update({ status, error: error ?? null, updated_at: new Date().toISOString() })
+        .eq("id", id);
+    }
   } catch (err: any) {
     console.warn("Notice updating email_log in DB:", err?.message);
   }
@@ -265,6 +336,9 @@ export async function logEmail(
   bodyPreview = "",
   metadata: Record<string, any> = {}
 ): Promise<string | null> {
+  const isTestOverride = isSafeTestEmailOverrideActive();
+  const effectiveSubjectKey = isTestOverride ? `safe-test:${subjectKey}` : subjectKey;
+  const effectiveMetadata = isTestOverride ? { ...metadata, safeTestOverride: true } : metadata;
   const generatedId = generateId();
   const retryCount = status === "failed" ? 1 : 0;
   const nextRetry = status === "failed" ? getNextRetryTime(1) : null;
@@ -272,7 +346,7 @@ export async function logEmail(
   const row: EmailLogRow = {
     id: generatedId,
     kind,
-    subject_key: subjectKey,
+    subject_key: effectiveSubjectKey,
     send_date: sendDate,
     recipients,
     subject: subject || null,
@@ -281,7 +355,7 @@ export async function logEmail(
     retry_count: retryCount,
     next_retry_at: nextRetry,
     body_preview: bodyPreview.slice(0, 500),
-    metadata,
+    metadata: effectiveMetadata,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString()
   };
@@ -289,7 +363,7 @@ export async function logEmail(
   inMemoryLogs.unshift(row);
   if (inMemoryLogs.length > 500) inMemoryLogs.pop();
 
-  const claimKey = `${kind}:${subjectKey}:${sendDate}`;
+  const claimKey = `${kind}:${effectiveSubjectKey}:${sendDate}`;
   inMemoryClaims.set(claimKey, { id: generatedId, expiresAt: Date.now() + STUCK_AFTER_MS, status });
 
   try {
@@ -298,25 +372,25 @@ export async function logEmail(
       .insert({
         id: generatedId,
         kind,
-        subject_key: subjectKey,
+        subject_key: effectiveSubjectKey,
         send_date: sendDate,
         recipients,
         subject,
         status,
         error: error ?? null,
         body_preview: bodyPreview.slice(0, 500),
-        metadata,
+        metadata: effectiveMetadata,
         retry_count: retryCount,
         next_retry_at: nextRetry
       })
       .select("id")
       .single();
 
-    if (insErr && insErr.message?.includes("retry_count")) {
+    if (insErr && isMissingEmailLogColumnError(insErr)) {
       await supabaseAdmin.from("email_log").insert({
         id: generatedId,
         kind,
-        subject_key: subjectKey,
+        subject_key: effectiveSubjectKey,
         send_date: sendDate,
         recipients,
         subject,

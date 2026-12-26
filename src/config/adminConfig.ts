@@ -10,6 +10,7 @@ const DEFAULT_ADMIN_EMAIL = "tglbiz101@gmail.com";
 export function getPrimaryAdminEmail(): string {
   const configured =
     parseEnv("ADMIN_EMAIL") ||
+    parseEnv("BREVO_SENDER_EMAIL") ||
     parseEnv("GMAIL_SENDER_EMAIL") ||
     parseEnv("GMAIL_USER") ||
     DEFAULT_ADMIN_EMAIL;
@@ -21,7 +22,11 @@ export function getPrimaryAdminEmail(): string {
 }
 
 export function getSmtpSenderEmail(): string {
-  // Keep SMTP sender unified with ADMIN_EMAIL unless GMAIL_USER explicitly matches a valid Gmail account
+  // Keep sender unified with BREVO_SENDER_EMAIL / ADMIN_EMAIL (falls back to legacy GMAIL_USER if set)
+  const brevoSender = parseEnv("BREVO_SENDER_EMAIL");
+  if (brevoSender && brevoSender.includes("@") && !brevoSender.endsWith("@topgrade.edu")) {
+    return brevoSender.trim().toLowerCase();
+  }
   const gmailUser = parseEnv("GMAIL_USER");
   if (gmailUser && gmailUser.includes("@") && !gmailUser.endsWith("@topgrade.edu")) {
     return gmailUser.trim().toLowerCase();

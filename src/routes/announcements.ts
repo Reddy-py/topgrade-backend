@@ -336,11 +336,13 @@ router.get("/diagnose", async (_req: Request, res: Response) => {
     return res.json({
       success: true,
       smtpConfigured: {
+        provider: "brevo",
         simulateEmails: process.env.SIMULATE_EMAILS === "true",
-        gmailUser: process.env.GMAIL_USER || "",
-        gmailSender: process.env.GMAIL_SENDER_EMAIL || "",
-        adminEmail: process.env.ADMIN_EMAIL || "",
-        hasAppPassword: Boolean((process.env.GMAIL_APP_PASSWORD || "").trim())
+        brevoSenderEmail: process.env.BREVO_SENDER_EMAIL || "",
+        brevoSenderName: process.env.BREVO_SENDER_NAME || "TOPGRADE",
+        hasBrevoApiKey: Boolean((process.env.BREVO_API_KEY || "").trim()),
+        safeTestRecipientConfigured: Boolean((process.env.EMAIL_SAFE_TEST_RECIPIENT || "").trim()),
+        adminEmail: process.env.ADMIN_EMAIL || ""
       },
       databaseEmailStats: {
         totalStudents: sRows.length,

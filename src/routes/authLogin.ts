@@ -5,9 +5,16 @@ import { supabaseAdmin } from "../supabase.js";
 import { loginAttemptTracker, rateLimit } from "../middleware/rateLimit.js";
 import { authenticateJwt, type AuthenticatedRequest } from "../middleware/auth.js";
 import { extractSessionId, revokeSession, checkAndTouchSession } from "../services/sessionTracker.js";
-import { parseEnv } from "../utils/parseEnv.js";
 
 const router = Router();
+
+type AuthClientFactory = (supabaseUrl: string, supabaseKey: string) => any;
+let testAuthClientFactory: AuthClientFactory | null = null;
+
+/** Test-only hook to inspect createClient() key & signInWithPassword() calls offline (NODE_ENV=test only). */
+export function setTestAuthClientFactory(factory: AuthClientFactory | null): void {
+  testAuthClientFactory = factory;
+}
 
 function isAuthInfrastructureError(err: any): boolean {
   if (!err) return false;
@@ -66,10 +73,10 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
   const { identifier, password } = req.body || {};
 
   const cleanIdentifier = String(identifier || "").trim();
-  const cleanPassword = String(password || "").trim();
+  const rawPassword = typeof password === "string" ? password : "";
 
   // 1. Basic validation
-  if (!cleanIdentifier || !cleanPassword || cleanIdentifier.length > 100 || cleanPassword.length > 128) {
+  if (!cleanIdentifier || !rawPassword.trim() || cleanIdentifier.length > 100 || rawPassword.length > 128) {
     return res.status(400).json({
       success: false,
       message: "Please enter your registered email, ID code, or phone number and password."
@@ -225,10 +232,10 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
       });
     }
 
-    // 5. Authenticate via Supabase Auth using isolated client (preserves supabaseAdmin service_role)
+    // 5. Authenticate via Supabase Auth using isolated anon client (never service_role!)
     const sbUrl = (process.env.SUPABASE_URL || "").trim();
-    const sbKey = (process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
-    if (!sbUrl || !sbKey) {
+    const sbAnonKey = (process.env.SUPABASE_ANON_KEY || "").trim();
+    if (!sbUrl || !sbAnonKey) {
       return res.status(503).json({
         success: false,
         code: "AUTH_SERVICE_UNAVAILABLE",
@@ -236,25 +243,24 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
       });
     }
 
-    const authClient = createClient(
-      sbUrl,
-      sbKey,
-      {
-        auth: {
-          persistSession: false,
-          autoRefreshToken: false,
-          detectSessionInUrl: false
-        },
-        realtime: {
-          // @ts-expect-error - ws is the correct type for Node.js transport
-          transport: ws
-        }
-      }
-    );
+    const authClient =
+      process.env.NODE_ENV === "test" && testAuthClientFactory
+        ? testAuthClientFactory(sbUrl, sbAnonKey)
+        : createClient(sbUrl, sbAnonKey, {
+            auth: {
+              persistSession: false,
+              autoRefreshToken: false,
+              detectSessionInUrl: false
+            },
+            realtime: {
+              // @ts-expect-error - ws is the correct type for Node.js transport
+              transport: ws
+            }
+          });
 
-    let authResult = await authClient.auth.signInWithPassword({
+    const authResult = await authClient.auth.signInWithPassword({
       email: targetEmail,
-      password: cleanPassword
+      password: rawPassword
     });
 
     if (authResult.error && isAuthInfrastructureError(authResult.error)) {
@@ -264,57 +270,6 @@ router.post("/login", loginIpRateLimit, async (req: Request, res: Response) => {
         code: "AUTH_SERVICE_UNAVAILABLE",
         message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
       });
-    }
-
-    // Flexible tolerance for common TopGrade password variants (@ symbol, missing '!', case, admin prefix)
-    if ((authResult.error || !authResult.data?.user) && (cleanPassword.toLowerCase().includes("topgrade"))) {
-      const candidates = new Set<string>();
-      
-      // If user typed 12 chars without exclamation mark (e.g. TopGrade2026)
-      if (!cleanPassword.endsWith("!")) candidates.add(cleanPassword + "!");
-      if (cleanPassword.endsWith("!")) candidates.add(cleanPassword.slice(0, -1));
-
-      // With or without @ symbol
-      if (cleanPassword.includes("@")) {
-        const withoutAt = cleanPassword.replace("@", "");
-        candidates.add(withoutAt);
-        if (!withoutAt.endsWith("!")) candidates.add(withoutAt + "!");
-      } else {
-        const withAt = cleanPassword.replace(/topgrade/i, "TopGrade@");
-        candidates.add(withAt);
-        if (!withAt.endsWith("!")) candidates.add(withAt + "!");
-      }
-
-      // Standard known TopGrade defaults
-      const envDefault = parseEnv("DEFAULT_INITIAL_PASSWORD");
-      if (envDefault) candidates.add(envDefault);
-      candidates.add("TopGradeDefault2026!");
-      candidates.add("TopGrade2026!");
-      candidates.add("TopGrade2026");
-      candidates.add("TopGrade@2026!");
-      candidates.add("TopGrade@2026");
-      candidates.add("TopGradeAdmin2026!");
-      candidates.add("Student@TopGrade2026");
-      candidates.add("Parent@TopGrade2026");
-
-      for (const altPassword of candidates) {
-        if (altPassword === cleanPassword) continue;
-        const retryResult = await authClient.auth.signInWithPassword({
-          email: targetEmail,
-          password: altPassword
-        });
-        if (retryResult.error && isAuthInfrastructureError(retryResult.error)) {
-          return res.status(503).json({
-            success: false,
-            code: "AUTH_SERVICE_UNAVAILABLE",
-            message: "Authentication service is temporarily unreachable (Supabase connection failed). Please verify the Supabase project is active."
-          });
-        }
-        if (!retryResult.error && retryResult.data?.user && retryResult.data?.session) {
-          authResult = retryResult;
-          break;
-        }
-      }
     }
 
     const { data: authData, error: authError } = authResult;

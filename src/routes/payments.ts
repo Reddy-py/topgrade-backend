@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router } from "express";
 import type { Request, Response } from "express";
 import { supabaseAdmin } from "../supabase.js";
@@ -918,14 +919,87 @@ router.get("/receipt/:orderId/html", async (req, res): Promise<any> => {
   }
 });
 
+/**
+ * Verifies raw-body HMAC-SHA256 hex signature using constant-time comparison.
+ * Does NOT invent any provider header name, prefix, or timestamp convention.
+ */
+export function verifyBankWebhookSignature(params: {
+  rawBody: Buffer;
+  signatureHeaderValue: string;
+  secret: string;
+}): boolean {
+  const { rawBody, signatureHeaderValue, secret } = params;
+  if (!Buffer.isBuffer(rawBody) || !secret || typeof signatureHeaderValue !== "string") {
+    return false;
+  }
+  const provided = signatureHeaderValue.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(provided)) {
+    return false;
+  }
+  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expectedBuf = Buffer.from(expected, "hex");
+  const providedBuf = Buffer.from(provided, "hex");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
 // ───────────────────────── Future Bank Integration Webhook ─────────────────────────
 /**
  * POST /api/payments/bank-webhook
- * Contract for direct bank integration (e.g. Plaid, Teller, bank direct feed).
- * Inserts bank_transactions rows and suggests matches.
- * NEVER auto-confirms UNLESS auto_confirm_strong_matches setting is true and match is strong.
+ * Fail-closed placeholder contract for future direct bank feed integration.
+ *
+ * Security invariants:
+ * - Returns HTTP 503 when BANK_WEBHOOK_SECRET is missing.
+ * - Returns HTTP 503 when BANK_WEBHOOK_SIGNATURE_HEADER is not configured
+ *   (no provider signature header name is invented in code).
+ * - Verifies HMAC-SHA256 strictly against the original raw request body buffer
+ *   (`req.rawBody` captured by express.json verify hook in src/index.ts), never
+ *   against re-serialized JSON.
+ * - Uses crypto.timingSafeEqual; rejects missing/invalid signatures with HTTP 401.
+ * - Never inserts bank_transactions or confirms orders before verification passes.
  */
 router.post("/bank-webhook", async (req, res): Promise<any> => {
+  const secret = (process.env.BANK_WEBHOOK_SECRET || "").trim();
+  if (!secret) {
+    return res.status(503).json({
+      received: false,
+      message: "Bank webhook is disabled: BANK_WEBHOOK_SECRET is not configured."
+    });
+  }
+
+  const signatureHeaderName = (process.env.BANK_WEBHOOK_SIGNATURE_HEADER || "").trim().toLowerCase();
+  if (!signatureHeaderName) {
+    return res.status(503).json({
+      received: false,
+      message: "Bank webhook is disabled: provider signature header (BANK_WEBHOOK_SIGNATURE_HEADER) is not configured."
+    });
+  }
+
+  const rawSignature = req.headers[signatureHeaderName];
+  if (typeof rawSignature !== "string" || !rawSignature.trim()) {
+    return res.status(401).json({
+      received: false,
+      message: "Unauthorized: missing webhook signature."
+    });
+  }
+
+  const rawBody = (req as any).rawBody;
+  if (!Buffer.isBuffer(rawBody)) {
+    return res.status(400).json({
+      received: false,
+      message: "Raw request body is unavailable for signature verification."
+    });
+  }
+
+  if (!verifyBankWebhookSignature({ rawBody, signatureHeaderValue: rawSignature, secret })) {
+    return res.status(401).json({
+      received: false,
+      message: "Unauthorized: invalid webhook signature."
+    });
+  }
+
   try {
     const payload = req.body || {};
     const items = Array.isArray(payload) ? payload : (payload.transactions || [payload]);

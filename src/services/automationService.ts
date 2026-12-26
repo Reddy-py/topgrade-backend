@@ -1,4 +1,5 @@
 import { supabaseAdmin } from "../supabase.js";
+import { isSafeTestEmailOverrideActive } from "./notificationService.js";
 import {
   getCachedInstituteSettings,
   isAutomationEnabled,
@@ -102,7 +103,8 @@ export async function claimAutomationAction(
   claimedDate?: string
 ): Promise<boolean> {
   const dateStr = claimedDate || getChicagoToday();
-  const memoryKey = `${claimType}::${entityId}::${dateStr}`;
+  const effectiveEntityId = isSafeTestEmailOverrideActive() ? `safe-test:${entityId}` : entityId;
+  const memoryKey = `${claimType}::${effectiveEntityId}::${dateStr}`;
 
   if (inMemoryAutomationClaims.has(memoryKey)) {
     return false;
@@ -113,7 +115,7 @@ export async function claimAutomationAction(
   try {
     const { error } = await supabaseAdmin.from("automation_claims").insert({
       claim_type: claimType,
-      entity_id: entityId,
+      entity_id: effectiveEntityId,
       claimed_date: dateStr,
       payload: payload || {},
       created_at: new Date().toISOString(),

@@ -46,6 +46,7 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
   const origFrom = (supabaseAdmin as any).from;
   const origRpc = (supabaseAdmin as any).rpc;
   const origSim = process.env.SIMULATE_EMAILS;
+  const origSafeTest = process.env.EMAIL_SAFE_TEST_RECIPIENT;
 
   const tables: Record<string, any[]> = {
     courses: [],
@@ -174,6 +175,7 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
 
   before(() => {
     process.env.SIMULATE_EMAILS = "true";
+    process.env.EMAIL_SAFE_TEST_RECIPIENT = "";
     process.env.ADMIN_EMAIL = "tglbiz101@gmail.com";
 
     (supabaseAdmin as any).from = (table: string) => makeBuilder(table);
@@ -298,6 +300,8 @@ describe("CRM Core Interlinked Business Rules E2E", () => {
     (supabaseAdmin as any).from = origFrom;
     (supabaseAdmin as any).rpc = origRpc;
     process.env.SIMULATE_EMAILS = origSim;
+    if (origSafeTest === undefined) delete process.env.EMAIL_SAFE_TEST_RECIPIENT;
+    else process.env.EMAIL_SAFE_TEST_RECIPIENT = origSafeTest;
     inMemoryCourseRegistrations.length = 0;
   });
 

@@ -15,7 +15,7 @@ import { getCachedInstituteSettings, formatPostalAddress, emailFooter } from "..
 import { verifyCanSpamAddress, buildUnsubscribeLink, generateUnsubscribeSignature, isUnsubscribed, recordUnsubscribe, resubscribe } from "../services/emailUnsubscribeService.js";
 import { listEmailLogs, logEmail, claimEmail } from "../services/emailLog.js";
 import { supabaseAdmin } from "../supabase.js";
-import nodemailer from "nodemailer";
+import { getBrevoConfig, validateBrevoConfig } from "../services/brevoEmailService.js";
 
 interface CheckResult {
   section: string;
@@ -129,32 +129,39 @@ async function runEmailDiagnostic() {
   console.log("            TOPGRADE LEARNING CRM — EMAIL PIPELINE DIAGNOSTIC SUITE            ");
   console.log("================================================================================\n");
 
-  // SECTION 1: SMTP / MAILER CONNECTIVITY & SIMULATION MODE
-  console.log("📋 SECTION 1: Mailer Connectivity & Simulation Verification");
+  // SECTION 1: BREVO API CONNECTIVITY & SIMULATION MODE
+  console.log("📋 SECTION 1: Brevo Email Provider & Simulation Verification");
   const isSimulated = process.env.SIMULATE_EMAILS === "true" || process.env.NODE_ENV === "test";
   if (isSimulated) {
     recordCheck(
-      "SMTP",
+      "Brevo",
       "Simulation mode configured (SIMULATE_EMAILS=true)",
       true,
-      "Safe local stack mode: all outgoing messages simulated and logged without touching production mail servers"
+      "Safe local stack mode: all outgoing messages simulated and logged without calling Brevo API"
     );
   } else {
-    const user = process.env.GMAIL_USER || process.env.GMAIL_SENDER_EMAIL;
-    const pass = process.env.GMAIL_APP_PASSWORD;
-    if (user && pass) {
-      try {
-        const transporter = nodemailer.createTransport({
-          service: "gmail",
-          auth: { user, pass }
-        });
-        await transporter.verify();
-        recordCheck("SMTP", `Live SMTP Transport connected (${user})`, true);
-      } catch (err: any) {
-        recordCheck("SMTP", "Live SMTP Transport credentials failed", false, err.message);
-      }
+    const brevoCfg = getBrevoConfig();
+    const check = validateBrevoConfig(brevoCfg);
+    if (!check.valid) {
+      recordCheck("Brevo", "Brevo configuration invalid or missing", false, check.error);
     } else {
-      recordCheck("SMTP", "Neither SIMULATE_EMAILS=true nor valid Gmail credentials found", false);
+      try {
+        const resp = await fetch("https://api.brevo.com/v3/account", {
+          method: "GET",
+          headers: {
+            "api-key": brevoCfg.apiKey,
+            Accept: "application/json"
+          },
+          signal: AbortSignal.timeout(10_000)
+        });
+        if (resp.ok) {
+          recordCheck("Brevo", `Live Brevo API connected (sender: ${brevoCfg.senderName} <${brevoCfg.senderEmail}>)`, true);
+        } else {
+          recordCheck("Brevo", `Brevo API account check failed (HTTP ${resp.status})`, false, "Verify BREVO_API_KEY and authorized IP settings.");
+        }
+      } catch (err: any) {
+        recordCheck("Brevo", "Brevo API connectivity failed", false, err?.message || "Network error");
+      }
     }
   }
 

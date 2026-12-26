@@ -38,8 +38,8 @@ export function validateProductionEnvironment(): void {
     ...(isSimulatedEmail
       ? []
       : [
-          { key: "GMAIL_USER", label: "Gmail Dispatch Account" },
-          { key: "GMAIL_APP_PASSWORD", label: "Gmail App Password" }
+          { key: "BREVO_API_KEY", label: "Brevo Transactional Email API Key" },
+          { key: "BREVO_SENDER_EMAIL", label: "Brevo Verified Sender Email" }
         ])
   ];
 

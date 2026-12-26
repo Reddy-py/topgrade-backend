@@ -1,4 +1,3 @@
-import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +6,8 @@ import { renderTemplate } from "./emailTemplateService.js";
 import { logEmail, statusFromDispatch } from "./emailLog.js";
 import { instituteToday } from "./instituteTime.js";
 import { isPlaceholderEmail, isRealEmail } from "../constants/domains.js";
-import { getPrimaryAdminEmail, getSmtpSenderEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
+import { getPrimaryAdminEmail, isNonDeliverableAdminAlias } from "../config/adminConfig.js";
+import { sendBrevoEmail } from "./brevoEmailService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,57 +57,59 @@ function htmlToPlainText(html: string): string {
     .trim();
 }
 
-let cachedTransporter: any = null;
-let lastTransporterCreds = "";
-let authRateLimitCooldownUntil = 0;
+let testMailTransportOverride: { sendMail: (opts: any) => Promise<any> } | null = null;
+let testBrevoFetchOverride: typeof fetch | null = null;
 
-function getTransporter(): { transporter: any; gmailUser: string } {
-  if (process.env.SIMULATE_EMAILS === "true" || process.env.NODE_ENV === "test" || process.env.SIMULATE_MAILER === "true") {
-    return { transporter: null, gmailUser: "simulated-mailer@topgrade.edu" };
+/** Test-only transport hook for deterministic unit verification of dispatchMultiChannelNotification. */
+export function setTestMailTransport(transport: { sendMail: (opts: any) => Promise<any> } | null): void {
+  testMailTransportOverride = transport;
+}
+
+/** Test-only fetch hook for exercising the live Brevo API path during unit tests (NODE_ENV=test only). */
+export function setTestBrevoFetch(fetchImpl: typeof fetch | null): void {
+  testBrevoFetchOverride = fetchImpl;
+}
+
+/**
+ * Resolves EMAIL_SAFE_TEST_RECIPIENT safely.
+ * Fails closed: if the env var is set (non-empty) to anything other than a valid real deliverable email,
+ * `active` is true and `valid` is false so dispatchMultiChannelNotification sends nothing.
+ */
+export function resolveSafeTestRecipientOverride(): {
+  active: boolean;
+  valid: boolean;
+  recipient: string;
+  reason?: string;
+} {
+  const raw = process.env.EMAIL_SAFE_TEST_RECIPIENT;
+  if (raw === undefined || raw === "") {
+    return { active: false, valid: true, recipient: "" };
   }
-  dotenv.config({ path: backendEnvPath });
-  const gmailUser = getSmtpSenderEmail();
-  const gmailPass = (process.env.GMAIL_APP_PASSWORD || "").trim();
-  const cleanPass = gmailPass.replace(/\s+/g, "");
-
-  if (authRateLimitCooldownUntil > Date.now()) {
-    const waitSec = Math.round((authRateLimitCooldownUntil - Date.now()) / 1000);
-    console.warn(`[NOTIFICATION] Google SMTP rate-limit cooldown active (${waitSec}s remaining). Pausing SMTP attempts so Google resets the lock.`);
-    return { transporter: null, gmailUser };
+  const clean = String(raw).trim().toLowerCase();
+  if (!clean || !isRealEmail(clean) || isPlaceholderEmail(clean) || isNonDeliverableAdminAlias(clean)) {
+    return {
+      active: true,
+      valid: false,
+      recipient: "",
+      reason: "EMAIL_SAFE_TEST_RECIPIENT is set but invalid or non-deliverable; failing closed (0 messages sent)."
+    };
   }
+  return { active: true, valid: true, recipient: clean };
+}
 
-  if (gmailUser && cleanPass) {
-    const credKey = `${gmailUser}:${cleanPass}`;
-    if (cachedTransporter && lastTransporterCreds === credKey) {
-      return { transporter: cachedTransporter, gmailUser };
-    }
+export function isSafeTestEmailOverrideActive(): boolean {
+  return resolveSafeTestRecipientOverride().active;
+}
 
-    try {
-      cachedTransporter = nodemailer.createTransport({
-        host: "smtp.gmail.com",
-        port: 465,
-        secure: true,
-        pool: true,
-        maxConnections: 1,
-        maxMessages: 100,
-        rateDelta: 1000,
-        rateLimit: 5,
-        auth: {
-          user: gmailUser,
-          pass: cleanPass,
-        },
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-      });
-      lastTransporterCreds = credKey;
-      return { transporter: cachedTransporter, gmailUser };
-    } catch (err: any) {
-      console.error("[NOTIFICATION] Failed to initialize Gmail transporter:", err?.message);
-    }
+function isEmailSimulationMode(): boolean {
+  if (process.env.NODE_ENV === "test" && (testBrevoFetchOverride || testMailTransportOverride)) {
+    return process.env.SIMULATE_EMAILS === "true" || process.env.SIMULATE_MAILER === "true";
   }
-  console.warn(`[NOTIFICATION] Transporter offline: user=${gmailUser}, pass=${cleanPass ? 'PRESENT' : 'MISSING'}`);
-  return { transporter: null, gmailUser };
+  return (
+    process.env.SIMULATE_EMAILS === "true" ||
+    process.env.SIMULATE_MAILER === "true" ||
+    process.env.NODE_ENV === "test"
+  );
 }
 
 /**
@@ -177,15 +179,16 @@ export function buildHtmlEmailTemplate(subject: string, message: string, role: s
 }
 
 /**
- * Central Multi-Channel Notification Dispatcher (Real Gmail SMTP + SMS Simulator)
+ * Central Multi-Channel Notification Dispatcher (Brevo Transactional Email API + SMS Simulator)
  */
 export interface DispatchResult {
   success: boolean;          // true only when no email failed
   dispatchedLogs: string[];
-  sent: number;              // really delivered to Gmail
-  failed: number;            // Gmail refused or was unreachable
-  simulated: number;         // no Gmail configured (development)
+  sent: number;              // accepted by Brevo API (or test transport)
+  failed: number;            // rejected, misconfigured, or unreachable
+  simulated: number;         // SIMULATE_EMAILS=true / test mode dry-run
   failures: string[];
+  messageIds?: string[];
   skippedRecipients?: Array<{ role: string; name?: string; email?: string; reason: string }>;
 }
 
@@ -195,11 +198,39 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
   let failed = 0;
   let simulated = 0;
   const failures: string[] = [];
+  const messageIds: string[] = [];
   const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
-  const { transporter } = getTransporter();
+
+  const safeOverride = resolveSafeTestRecipientOverride();
+  if (safeOverride.active && !safeOverride.valid) {
+    const errMsg = safeOverride.reason || "EMAIL_SAFE_TEST_RECIPIENT is invalid; failing closed.";
+    console.error(`🛑 [SAFE TEST FAIL-CLOSED] ${errMsg}`);
+    return {
+      success: false,
+      dispatchedLogs: [`[BLOCKED-INVALID-SAFE-TEST-OVERRIDE] ${errMsg}`],
+      sent: 0,
+      failed: Math.max(payload.recipients.length, 1),
+      simulated: 0,
+      failures: [errMsg],
+      skippedRecipients: payload.recipients.map(r => ({
+        role: r.role,
+        ...(r.name ? { name: r.name } : {}),
+        ...(r.email ? { email: r.email } : {}),
+        reason: errMsg
+      }))
+    };
+  }
+
+  const simulatedMode = isEmailSimulationMode();
+  const useTestTransport = process.env.NODE_ENV === "test" && Boolean(testMailTransportOverride) && !testBrevoFetchOverride;
+  if (!simulatedMode && !useTestTransport) {
+    dotenv.config({ path: backendEnvPath });
+  }
+
+  const seenNormalizedEmails = new Set<string>();
 
   for (const recipient of payload.recipients) {
-    const emailTarget = String(recipient.email || "").trim();
+    const emailTarget = String(recipient.email || "").trim().toLowerCase();
     if (!emailTarget) {
       skippedRecipients.push({ role: recipient.role, ...(recipient.name ? { name: recipient.name } : {}), reason: "Missing email on file" });
       dispatchedLogs.push(`[SKIPPED-NO-EMAIL] Skipped ${recipient.role} (${recipient.name || "Unknown"}) — no email on file`);
@@ -215,86 +246,145 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
       dispatchedLogs.push(`[SKIPPED-PLACEHOLDER] Skipped dispatch to placeholder/invalid address ${emailTarget}`);
       continue;
     }
+    if (seenNormalizedEmails.has(emailTarget)) {
+      skippedRecipients.push({
+        role: recipient.role,
+        ...(recipient.name ? { name: recipient.name } : {}),
+        email: emailTarget,
+        reason: "Duplicate recipient in same notification batch"
+      });
+      dispatchedLogs.push(`[SKIPPED-DUPLICATE] Skipped duplicate recipient ${recipient.role} <${emailTarget}> in same notification batch`);
+      continue;
+    }
+    seenNormalizedEmails.add(emailTarget);
 
     const phoneTarget = recipient.phone || "";
     const recipientName = recipient.name || recipient.role;
+    const deliveryTarget = safeOverride.active ? safeOverride.recipient : emailTarget;
+    const deliverySubject = safeOverride.active
+      ? `[SAFE TEST -> Intended: ${recipient.role} <${emailTarget}>] ${payload.subject}`
+      : payload.subject;
 
-    // Real Gmail Send if Transporter configured
-    if (transporter && emailTarget) {
-      try {
-        const senderAddress = getSmtpSenderEmail();
-        const isRawHtml = (payload.message || "").trim().startsWith("<");
-        let htmlContent = isRawHtml ? payload.message : buildHtmlEmailTemplate(
-          payload.subject,
-          payload.message,
-          recipient.role,
-          recipientName,
-          payload.actionUrl,
-          payload.escapeMessage === true
+    // Live email delivery via Brevo Transactional Email API (or test transport mock)
+    if (!simulatedMode && deliveryTarget) {
+      const isRawHtml = (payload.message || "").trim().startsWith("<");
+      const safeTestBanner = safeOverride.active
+        ? `<div style="background:#fef3c7;border:1px solid #f59e0b;padding:10px 14px;border-radius:6px;margin-bottom:14px;font-family:sans-serif;font-size:12px;color:#92400e;"><strong>SAFE TEST OVERRIDE ACTIVE:</strong> Redirected from <code>${escapeHtml(recipient.role)} &lt;${escapeHtml(emailTarget)}&gt;</code> to <code>${escapeHtml(deliveryTarget)}</code>.</div>`
+        : "";
+      let htmlContent = isRawHtml
+        ? `${safeTestBanner}${payload.message}`
+        : buildHtmlEmailTemplate(
+            payload.subject,
+            payload.message,
+            recipient.role,
+            recipientName,
+            payload.actionUrl,
+            payload.escapeMessage === true
+          );
+      if (safeOverride.active && !isRawHtml) {
+        htmlContent = `${safeTestBanner}${htmlContent}`;
+      }
+
+      if (isRawHtml) {
+        const footerText = emailFooter();
+        const cleanFooter = escapeHtml(footerText).replace(/\n/g, "<br>");
+        if (!htmlContent.includes(cleanFooter) && !htmlContent.includes(footerText)) {
+          htmlContent += `
+            <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; padding: 15px 20px; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; margin-top: 20px;">
+              <p style="margin: 0; font-weight: 600; color: #475569;">${cleanFooter}</p>
+              <p style="margin: 4px 0 0 0;">&copy; ${new Date().getFullYear()} ${escapeHtml(getCachedInstituteSettings().institute_name || "Top Grade Learning")}. All rights reserved.</p>
+            </div>
+          `;
+        }
+      }
+
+      const mailHeaders: Record<string, string> = {};
+      if (payload.unsubLink) {
+        mailHeaders["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
+        mailHeaders["List-Unsubscribe"] = `<${payload.unsubLink}>`;
+      }
+
+      const replyToEmail = safeOverride.active
+        ? deliveryTarget
+        : (getCachedInstituteSettings().support_email || getPrimaryAdminEmail());
+      const textContent = htmlToPlainText(htmlContent);
+
+      if (useTestTransport && testMailTransportOverride) {
+        try {
+          const fromEmail = (process.env.BREVO_SENDER_EMAIL || getPrimaryAdminEmail()).trim().toLowerCase();
+          const fromName = (process.env.BREVO_SENDER_NAME || "TOPGRADE").trim() || "TOPGRADE";
+          const sendPromise = testMailTransportOverride.sendMail({
+            from: `"${escapeHtml(fromName)}" <${fromEmail}>`,
+            replyTo: replyToEmail,
+            to: deliveryTarget,
+            subject: deliverySubject,
+            text: textContent,
+            html: htmlContent,
+            attachments: payload.attachments,
+            headers: Object.keys(mailHeaders).length > 0 ? mailHeaders : undefined
+          });
+          const timeoutPromise = new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Email transport timeout after 15 seconds")), 15000)
+          );
+          const info = await Promise.race([sendPromise, timeoutPromise]);
+          if (info?.messageId) messageIds.push(String(info.messageId));
+          sent++;
+          const liveLog = safeOverride.active
+            ? `✅ [TEST TRANSPORT SENT - SAFE OVERRIDE] Delivered to: <${deliveryTarget}> (Intended: ${recipient.role} <${emailTarget}>) | Subject: "${payload.subject}"`
+            : `✅ [TEST TRANSPORT SENT] To: ${recipient.role} <${emailTarget}> | Subject: "${payload.subject}"`;
+          console.log(liveLog);
+          dispatchedLogs.push(liveLog);
+        } catch (err: any) {
+          console.error(`❌ [EMAIL TRANSPORT FAILURE] Could not send to ${deliveryTarget}:`, err.message);
+          failed++;
+          failures.push(`${deliveryTarget}: ${err.message}`);
+          dispatchedLogs.push(`⚠️ [EMAIL FAILED, NOT SENT] To: ${recipient.role} <${deliveryTarget}> | Subject: "${payload.subject}"`);
+        }
+      } else {
+        const brevoRes = await sendBrevoEmail(
+          {
+            toEmail: deliveryTarget,
+            toName: recipientName,
+            subject: deliverySubject,
+            htmlContent,
+            textContent,
+            replyToEmail,
+            ...(Object.keys(mailHeaders).length > 0 ? { headers: mailHeaders } : {}),
+            ...(payload.attachments ? { attachments: payload.attachments } : {})
+          },
+          process.env.NODE_ENV === "test" && testBrevoFetchOverride
+            ? { fetchImpl: testBrevoFetchOverride }
+            : {}
         );
 
-        if (isRawHtml) {
-          const footerText = emailFooter();
-          const cleanFooter = escapeHtml(footerText).replace(/\n/g, "<br>");
-          if (!htmlContent.includes(cleanFooter) && !htmlContent.includes(footerText)) {
-            htmlContent += `
-              <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; padding: 15px 20px; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; margin-top: 20px;">
-                <p style="margin: 0; font-weight: 600; color: #475569;">${cleanFooter}</p>
-                <p style="margin: 4px 0 0 0;">&copy; ${new Date().getFullYear()} ${escapeHtml(getCachedInstituteSettings().institute_name || "Top Grade Learning")}. All rights reserved.</p>
-              </div>
-            `;
-          }
+        if (brevoRes.ok) {
+          sent++;
+          if (brevoRes.messageId) messageIds.push(brevoRes.messageId);
+          const idSuffix = brevoRes.messageId ? ` | MessageId: ${brevoRes.messageId}` : "";
+          const liveLog = safeOverride.active
+            ? `✅ [BREVO EMAIL SENT - SAFE OVERRIDE] Delivered to: <${deliveryTarget}> (Intended: ${recipient.role} <${emailTarget}>) | Subject: "${payload.subject}"${idSuffix}`
+            : `✅ [BREVO EMAIL SENT] To: ${recipient.role} <${emailTarget}> | Subject: "${payload.subject}"${idSuffix}`;
+          console.log(liveLog);
+          dispatchedLogs.push(liveLog);
+        } else {
+          const errMsg = brevoRes.error || "Unknown Brevo API delivery failure";
+          console.error(`❌ [BREVO API FAILURE] (${brevoRes.errorCategory || "API_ERROR"}) To: ${deliveryTarget} | ${errMsg}`);
+          failed++;
+          failures.push(`${deliveryTarget}: ${errMsg}`);
+          const fallbackLog = `⚠️ [BREVO FAILED, NOT SENT] To: ${recipient.role} <${deliveryTarget}> | Subject: "${payload.subject}" | ${errMsg}`;
+          dispatchedLogs.push(fallbackLog);
         }
-
-        const mailHeaders: Record<string, string> = {};
-        if (payload.unsubLink) {
-          mailHeaders["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
-          mailHeaders["List-Unsubscribe"] = `<${payload.unsubLink}>`;
-        }
-
-        const sendPromise = transporter.sendMail({
-          from: `"${escapeHtml(getCachedInstituteSettings().institute_name || "Top Grade Learning")}" <${senderAddress}>`,
-          replyTo: getCachedInstituteSettings().support_email || senderAddress,
-          to: emailTarget,
-          subject: payload.subject,
-          text: htmlToPlainText(htmlContent),
-          html: htmlContent,
-          attachments: payload.attachments,
-          headers: Object.keys(mailHeaders).length > 0 ? mailHeaders : undefined
-        });
-
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("SMTP socket timeout after 15 seconds")), 15000)
-        );
-
-        await Promise.race([sendPromise, timeoutPromise]);
-
-        sent++;
-        const liveLog = `✅ [REAL GMAIL SENT] To: ${recipient.role} <${emailTarget}> | Subject: "${payload.subject}"`;
-        console.log(liveLog);
-        dispatchedLogs.push(liveLog);
-      } catch (err: any) {
-        console.error(`❌ [GMAIL SMTP FAILURE] Could not send to ${emailTarget}:`, err.message);
-        if (err.message?.includes("454") || err.message?.includes("Too many login attempts")) {
-          authRateLimitCooldownUntil = Date.now() + 15 * 60 * 1000;
-          console.warn(`[NOTIFICATION] Triggered 15-minute cooldown to allow Google SMTP authentication rate-limit to clear.`);
-        }
-        failed++;
-        failures.push(`${emailTarget}: ${err.message}`);
-        const fallbackLog = `⚠️ [GMAIL FAILED, NOT SENT] To: ${recipient.role} <${emailTarget}> | Subject: "${payload.subject}"`;
-        console.log(fallbackLog);
-        dispatchedLogs.push(fallbackLog);
       }
     } else {
-      // Simulation Log
+      // Simulation Log (zero API call)
       simulated++;
-      const emailLog = `📧 [SIMULATED EMAIL] Event: ${payload.eventType} | To: ${recipient.role} (${recipientName}) <${emailTarget}> | Subject: "${payload.subject}"`;
+      const emailLog = `📧 [SIMULATED EMAIL] Event: ${payload.eventType} | To: ${recipient.role} (${recipientName}) <${deliveryTarget}> | Subject: "${deliverySubject}"`;
       console.log(emailLog);
       dispatchedLogs.push(emailLog);
     }
 
-    // SMS Dispatch Log
-    if (recipient.role === "PARENT" || recipient.role === "STUDENT" || recipient.phone) {
+    // SMS Dispatch Log (never sends to external SMS/WhatsApp provider; suppressed in safe test override)
+    if (!safeOverride.active && (recipient.role === "PARENT" || recipient.role === "STUDENT" || recipient.phone)) {
       const smsContent = payload.smsMessage || payload.message;
       const smsLog = `📱 [SMS SENT] Event: ${payload.eventType} | To: ${recipient.role} (${phoneTarget || "N/A"}) | Message: "${smsContent.substring(0, 120)}..."`;
       console.log(smsLog);
@@ -302,7 +392,16 @@ export async function dispatchMultiChannelNotification(payload: NotificationPayl
     }
   }
 
-  return { success: failed === 0, dispatchedLogs, sent, failed, simulated, failures, ...(skippedRecipients.length > 0 ? { skippedRecipients } : {}) };
+  return {
+    success: failed === 0,
+    dispatchedLogs,
+    sent,
+    failed,
+    simulated,
+    failures,
+    ...(messageIds.length > 0 ? { messageIds } : {}),
+    ...(skippedRecipients.length > 0 ? { skippedRecipients } : {})
+  };
 }
 
 /**
