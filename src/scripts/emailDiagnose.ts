@@ -114,7 +114,7 @@ const FIXTURE_DATA: Record<string, any> = {
   suggestion_title: "Transition to Advanced Competitive Coding",
   recommendation_text: "Leo demonstrates strong aptitude in algorithms and is ready for national competition prep.",
   quantity: 10,
-  checkout_url: "https://checkout.stripe.com/pay/cs_test_sample"
+  checkout_url: "https://topgrade-vert.vercel.app/app/fees"
 };
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs = 800, fallback: T): Promise<T> {

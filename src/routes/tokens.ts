@@ -3,13 +3,10 @@ import { supabaseAdmin } from "../supabase.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import {
   applyTokens,
-  createOrder,
   findCourse,
   findStudent,
-  fulfillOrder,
   getBalances,
 } from "../services/tokenService.js";
-import { getAccessScope, allowsStudent } from "../services/accessScope.js";
 import { dispatchMultiChannelNotification } from "../services/notificationService.js";
 import { isRealEmail } from "../constants/domains.js";
 
@@ -17,83 +14,18 @@ const router = Router();
 
 /**
  * POST /api/tokens/purchase
- * Built-in self-serve token checkout ($1/token default per course rate).
- * Student (for self) or Parent (for child) buys custom tokens (2, 3, 5, 10, etc.) for a specific course.
+ * HARD-DISABLED (HTTP 410 Gone).
+ * Unpaid self-serve instant token checkout has been permanently removed so no student
+ * or parent can mint course hours without verified payment or admin grant.
  */
-router.post("/purchase", async (req: Request, res: Response) => {
-  const authReq = req as AuthenticatedRequest;
-  const user = authReq.user;
-  if (!user) {
-    return res.status(401).json({ success: false, message: "Unauthorized: sign in to buy tokens." });
-  }
-
-  try {
-    const rawQty = req.body?.quantity ?? req.body?.tokens ?? req.body?.hours;
-    const quantity = Math.floor(Number(rawQty));
-    const courseId = String(req.body?.course_id || "").trim();
-    const note = req.body?.note ? String(req.body.note).trim().slice(0, 300) : "Instant Course Token Checkout";
-
-    if (!courseId) {
-      return res.status(400).json({ success: false, message: "Course selection is required." });
-    }
-    if (!Number.isFinite(quantity) || quantity < 1 || quantity > 500) {
-      return res.status(400).json({ success: false, message: "Please enter a valid token quantity between 1 and 500." });
-    }
-
-    let targetStudentId = String(req.body?.student_id || "").trim();
-    if (!targetStudentId && user.role === "STUDENT") {
-      const scope = await getAccessScope(user);
-      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      const myUuid = Array.from(scope.studentKeys).find(k => uuidRe.test(k));
-      if (myUuid) targetStudentId = myUuid;
-    }
-
-    if (!targetStudentId) {
-      return res.status(400).json({ success: false, message: "Student ID is required." });
-    }
-
-    if (user.role !== "ADMIN") {
-      const scope = await getAccessScope(user);
-      if (!allowsStudent(scope, targetStudentId)) {
-        return res.status(403).json({ success: false, message: "Forbidden: You can only buy tokens for yourself or your child." });
-      }
-    }
-
-    const { order, student, course } = await createOrder({
-      studentIdOrCode: targetStudentId,
-      courseIdOrName: courseId,
-      quantity,
-      plan: "HOURS",
-      provider: "OTHER",
-      providerRef: "INSTANT_TOKEN_PORTAL",
-      status: "PENDING_PAYMENT",
-      payerEmail: user.email || studentFallbackEmail(user.role),
-      note,
-      by: user.id || user.email || "portal",
-    });
-
-    const fulfillment = await fulfillOrder(order, user.id || user.email || "portal");
-
-    return res.status(201).json({
-      success: true,
-      message: `Purchased ${order.quantity} token(s) ($${Number(order.amount_total).toFixed(2)}) for '${course.name}'. New balance: ${fulfillment.balance} token(s).`,
-      order: {
-        ...order,
-        status: "PAID",
-        student_name: student.name,
-        student_code: student.code,
-      },
-      balance: fulfillment.balance,
-      credited: fulfillment.credited,
-    });
-  } catch (err: any) {
-    return res.status(400).json({ success: false, message: err?.message || "Failed to purchase course tokens." });
-  }
+router.post("/purchase", (_req: Request, res: Response) => {
+  return res.status(410).json({
+    success: false,
+    code: "INSTANT_TOKEN_CHECKOUT_DISABLED",
+    message:
+      "Instant unpaid token checkout has been disabled. Please create a Zelle payment order; hours are credited after administrator bank verification.",
+  });
 });
-
-function studentFallbackEmail(role: string): string {
-  return role === "ADMIN" ? (process.env.ADMIN_EMAIL || "tglbiz101@gmail.com") : "";
-}
 
 /**
  * POST /api/tokens/grant
@@ -101,7 +33,11 @@ function studentFallbackEmail(role: string): string {
  */
 router.post("/grant", async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const adminEmail = authReq.user?.email || "Admin";
+  const user = authReq.user;
+  if (!user || user.role !== "ADMIN") {
+    return res.status(403).json({ success: false, message: "Forbidden: Only administrators can grant tokens manually." });
+  }
+  const adminEmail = user.email || user.id || "Admin";
 
   try {
     const { student_id, course_id, hours, quantity, package_id, validity_days, note } = req.body || {};
@@ -113,6 +49,10 @@ router.post("/grant", async (req: Request, res: Response) => {
 
     if (isNaN(numHours) || numHours <= 0) {
       return res.status(400).json({ success: false, message: "Tokens/hours must be a positive number." });
+    }
+
+    if (!String(note || "").trim()) {
+      return res.status(400).json({ success: false, message: "A mandatory reason note is required for manual token grants." });
     }
 
     const student = await findStudent(String(student_id));

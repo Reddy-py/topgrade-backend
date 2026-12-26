@@ -458,19 +458,24 @@ export class BankReconciliationService {
   }
 
   /**
-   * Confirms payment and credits hours in one atomic database operation.
-   * Handles full payment, partial payment (proportional hours credit with mandatory note), or manual confirmation.
+   * Confirms Zelle payment and credits hours idempotently after manual admin verification.
+   * Requires a positive received amount and a mandatory verification note.
+   * Partial payments NEVER auto-convert: they require explicit isPartial=true,
+   * explicit creditHours, and a mandatory mismatchNote.
    */
   public static async confirmPayment(p: {
     orderId: string;
     bankTransactionId?: string | null;
     adminId: string;
+    adminLabel?: string | null;
     amountReceived: number;
     isPartial?: boolean;
     creditHours?: number | null;
     mismatchNote?: string | null;
+    payerName?: string | null;
+    paymentDate?: string | null;
     isManual?: boolean;
-  }): Promise<{ success: boolean; balance: number; message: string }> {
+  }): Promise<{ success: boolean; balance: number; status: "PAID" | "PARTIAL"; hoursCredited: number; message: string }> {
     // 1. Fetch order
     const { data: order, error: orderErr } = await supabaseAdmin
       .from("token_orders")
@@ -492,28 +497,48 @@ export class BankReconciliationService {
 
     const expectedAmount = Number(order.amount_total);
     const amountReceived = Number(p.amountReceived);
+    if (!Number.isFinite(amountReceived) || amountReceived <= 0) {
+      throw new Error("Amount received must be a positive number.");
+    }
+
+    const verificationNote = String(p.mismatchNote || "").trim();
+    if (!verificationNote) {
+      throw new Error("A mandatory verification note is required to confirm a payment.");
+    }
+
     const isAmountDifferent = Math.abs(expectedAmount - amountReceived) >= 0.01;
+    const isUnderpaid = amountReceived < expectedAmount - 0.01;
 
-    if (isAmountDifferent && !p.mismatchNote) {
-      throw new Error("An admin note is strictly required when the received amount differs from the order amount.");
-    }
-
-    // Determine final status & hours to credit
+    // Partial payments require explicit admin approval (isPartial=true) + explicit creditHours
     let finalStatus: "PAID" | "PARTIAL" = "PAID";
-    let hoursToCredit = order.quantity;
+    let hoursToCredit = Number(order.quantity);
 
-    if (p.isPartial || (isAmountDifferent && amountReceived < expectedAmount)) {
-      finalStatus = "PARTIAL";
-      // If admin specified exact hours to credit, use that; otherwise calculate proportionally
-      if (p.creditHours !== undefined && p.creditHours !== null) {
-        hoursToCredit = Math.max(0, p.creditHours);
-      } else {
-        const unitPrice = Number(order.unit_price) || (order.quantity > 0 ? expectedAmount / order.quantity : 1);
-        hoursToCredit = Math.max(0, Math.floor(amountReceived / unitPrice));
+    if (p.isPartial || isUnderpaid) {
+      if (!p.isPartial) {
+        throw new Error(
+          `Received amount ($${amountReceived.toFixed(2)}) is less than expected order total ($${expectedAmount.toFixed(2)}). Partial payments require explicit admin approval (isPartial=true), explicit creditHours, and a mismatch note.`
+        );
       }
+      if (p.creditHours === undefined || p.creditHours === null || !Number.isInteger(Number(p.creditHours)) || Number(p.creditHours) < 0) {
+        throw new Error("Partial payment confirmation requires an explicit whole number of hours to credit.");
+      }
+      finalStatus = "PARTIAL";
+      hoursToCredit = Number(p.creditHours);
+    } else if (isAmountDifferent && p.creditHours !== undefined && p.creditHours !== null) {
+      hoursToCredit = Math.max(0, Math.floor(Number(p.creditHours)));
     }
 
-    // 2. Execute via atomic RPC or sequential guaranteed update
+    // Build enriched audit note preserving payer name, bank tx ref, payment date, and admin identity
+    const auditParts: string[] = [];
+    if (p.adminLabel) auditParts.push(`Verified by: ${p.adminLabel}`);
+    if (p.payerName) auditParts.push(`Payer: ${p.payerName}`);
+    if (p.bankTransactionId) auditParts.push(`Bank Ref: ${p.bankTransactionId}`);
+    if (p.paymentDate) auditParts.push(`Paid At: ${p.paymentDate}`);
+    auditParts.push(`Received: $${amountReceived.toFixed(2)} / Expected: $${expectedAmount.toFixed(2)}`);
+    auditParts.push(`Note: ${verificationNote}`);
+    const fullAuditNote = auditParts.join(" | ").slice(0, 1000);
+
+    // 2. Execute via atomic RPC or safe idempotent fallback
     let balance = 0;
     try {
       const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("zelle_confirm_order", {
@@ -523,33 +548,34 @@ export class BankReconciliationService {
         p_amount_received: amountReceived,
         p_status: finalStatus,
         p_credit_hours: hoursToCredit,
-        p_mismatch_note: p.mismatchNote || null,
-        p_is_manual: Boolean(p.isManual),
+        p_mismatch_note: fullAuditNote,
+        p_is_manual: Boolean(p.isManual ?? true),
       });
 
       if (!rpcErr && rpcRes && rpcRes[0]?.out_success) {
         balance = Number(rpcRes[0]?.out_balance || 0);
-      } else if (rpcErr) {
-        // Fallback to transactional TS updates if RPC not yet migrated in test env
-        balance = await this.fallbackConfirm(order, p, finalStatus, hoursToCredit);
+      } else {
+        balance = await this.fallbackConfirm(order, p, finalStatus, hoursToCredit, fullAuditNote);
       }
     } catch {
-      balance = await this.fallbackConfirm(order, p, finalStatus, hoursToCredit);
+      balance = await this.fallbackConfirm(order, p, finalStatus, hoursToCredit, fullAuditNote);
     }
 
-    // 3. Dispatch automated confirmation emails (simulated in test mode)
+    // 3. Dispatch confirmation / partial notice emails via Brevo
     const student = await findStudent(order.student_id);
     if (student) {
       if (finalStatus === "PAID") {
-        void this.dispatchConfirmedEmail(order, student, hoursToCredit, balance);
+        void this.dispatchConfirmedEmail(order, student, hoursToCredit, balance, amountReceived);
       } else {
-        void this.dispatchMismatchEmail(order, student, amountReceived, expectedAmount, hoursToCredit, p.mismatchNote || "");
+        void this.dispatchMismatchEmail(order, student, amountReceived, expectedAmount, hoursToCredit, fullAuditNote);
       }
     }
 
     return {
       success: true,
       balance,
+      status: finalStatus,
+      hoursCredited: hoursToCredit,
       message: `${hoursToCredit} hour(s) credited. Order marked as ${finalStatus}.`,
     };
   }
@@ -558,27 +584,63 @@ export class BankReconciliationService {
     order: any,
     p: any,
     finalStatus: string,
-    hoursToCredit: number
+    hoursToCredit: number,
+    fullAuditNote: string
   ): Promise<number> {
-    if (p.bankTransactionId) {
-      await supabaseAdmin.from("bank_transactions").update({
-        status: p.isManual ? "MANUAL_MATCHED" : "MATCHED",
-        matched_order_id: order.id,
-        matched_at: new Date().toISOString(),
-        matched_by: p.adminId,
-        is_manual: Boolean(p.isManual),
-      }).eq("id", p.bankTransactionId);
+    if (p.bankTransactionId && /^[0-9a-f-]{36}$/i.test(String(p.bankTransactionId))) {
+      try {
+        await supabaseAdmin.from("bank_transactions").update({
+          status: p.isManual ? "MANUAL_MATCHED" : "MATCHED",
+          matched_order_id: order.id,
+          matched_at: new Date().toISOString(),
+          matched_by: p.adminId,
+          is_manual: Boolean(p.isManual ?? true),
+        }).eq("id", p.bankTransactionId);
+      } catch {
+        // Optional when bank_transactions table is not yet migrated on live DB
+      }
     }
 
-    await supabaseAdmin.from("token_orders").update({
+    const paidTimestamp = p.paymentDate && !Number.isNaN(new Date(p.paymentDate).getTime())
+      ? new Date(p.paymentDate).toISOString()
+      : new Date().toISOString();
+
+    const updatePayload: Record<string, any> = {
       status: finalStatus,
-      paid_at: new Date().toISOString(),
+      paid_at: paidTimestamp,
       confirmed_at: new Date().toISOString(),
       confirmed_by: p.adminId,
       amount_received: p.amountReceived,
-      mismatch_note: p.mismatchNote || null,
+      mismatch_note: fullAuditNote,
+      note: fullAuditNote.slice(0, 500),
       bank_transaction_id: p.bankTransactionId || order.bank_transaction_id || null,
-    }).eq("id", order.id);
+    };
+
+    // Safely strip columns absent in older live schema cache while keeping core status/note/paid_at
+    let { error: updErr } = await supabaseAdmin
+      .from("token_orders")
+      .update(updatePayload)
+      .eq("id", order.id)
+      .neq("status", "PAID");
+
+    while (updErr && updErr.message.includes("column of 'token_orders' in the schema cache")) {
+      const m = updErr.message.match(/Could not find the '([^']+)' column/);
+      if (m && m[1] && m[1] in updatePayload) {
+        delete updatePayload[m[1]];
+        const retry = await supabaseAdmin
+          .from("token_orders")
+          .update(updatePayload)
+          .eq("id", order.id)
+          .neq("status", "PAID");
+        updErr = retry.error;
+      } else {
+        break;
+      }
+    }
+
+    if (updErr) {
+      throw new Error(`Could not update order status: ${updErr.message}`);
+    }
 
     let balance = 0;
     if (hoursToCredit > 0) {
@@ -588,8 +650,8 @@ export class BankReconciliationService {
         delta: hoursToCredit,
         reason: "PURCHASE",
         ref: order.order_number,
-        note: `Zelle confirmation: ${order.order_number} (${p.isManual ? "manual" : "bank-verified"})`,
-        by: p.adminId,
+        note: `Zelle verified: ${order.order_number} | ${fullAuditNote}`.slice(0, 500),
+        by: p.adminLabel || p.adminId,
       });
       balance = applyRes.balance;
     }
@@ -597,7 +659,7 @@ export class BankReconciliationService {
   }
 
   /**
-   * Rejects an order with a mandatory reason.
+   * Rejects a pending order with a mandatory reason and emails the parent.
    */
   public static async rejectOrder(orderId: string, reason: string, adminId: string): Promise<void> {
     if (!reason || !reason.trim()) {
@@ -607,12 +669,31 @@ export class BankReconciliationService {
     if (!order) throw new Error("Order not found.");
     if (order.status === "PAID") throw new Error("Paid orders cannot be rejected.");
 
-    await supabaseAdmin.from("token_orders").update({
+    const rejectNote = `Rejected by admin (${adminId}): ${reason.trim()}`;
+    const patch: Record<string, any> = {
       status: "CANCELLED",
-      mismatch_note: `Rejected by admin (${adminId}): ${reason.trim()}`,
+      mismatch_note: rejectNote,
+      note: rejectNote.slice(0, 500),
       confirmed_by: adminId,
       confirmed_at: new Date().toISOString(),
-    }).eq("id", orderId);
+    };
+    let { error } = await supabaseAdmin.from("token_orders").update(patch).eq("id", orderId);
+    while (error && error.message.includes("column of 'token_orders' in the schema cache")) {
+      const m = error.message.match(/Could not find the '([^']+)' column/);
+      if (m && m[1] && m[1] in patch) {
+        delete patch[m[1]];
+        const retry = await supabaseAdmin.from("token_orders").update(patch).eq("id", orderId);
+        error = retry.error;
+      } else {
+        break;
+      }
+    }
+    if (error) throw new Error(`Could not reject order: ${error.message}`);
+
+    const student = await findStudent(order.student_id);
+    if (student) {
+      void this.dispatchRejectedEmail(order as OrderRow, student, reason.trim());
+    }
   }
 
   /**
@@ -743,23 +824,28 @@ export class BankReconciliationService {
     }).catch(err => console.warn("Order created email notice:", err?.message));
   }
 
-  public static async dispatchConfirmedEmail(order: OrderRow, student: StudentInfo, creditedHours: number, balance: number): Promise<void> {
+  public static async dispatchConfirmedEmail(order: OrderRow, student: StudentInfo, creditedHours: number, balance: number, amountReceived?: number): Promise<void> {
     const s = getCachedInstituteSettings();
     const receiptData = buildReceiptData(order, student);
-    receiptData.paymentMethod = "Zelle (Bank Verified)";
+    receiptData.paymentMethod = "Zelle (Admin Verified)";
     receiptData.purchasedHours = creditedHours;
+    if (amountReceived !== undefined) receiptData.totalPayable = amountReceived;
 
     const receiptHtml = ReceiptPdfService.generateReceiptHtml(receiptData);
-    const recipientEmail = student.parentEmails[0] || order.payer_email || student.email;
+    const recipients: Array<{ role: "STUDENT" | "PARENT" | "ADMIN"; email: string; name: string }> = [
+      { role: "ADMIN", email: process.env.ADMIN_EMAIL || "tglbiz101@gmail.com", name: "Administrator" },
+    ];
+    if (student.email) recipients.push({ role: "STUDENT", email: student.email, name: student.name });
+    for (const pe of student.parentEmails || []) {
+      if (pe) recipients.push({ role: "PARENT", email: pe, name: "Parent" });
+    }
+    if (order.payer_email) recipients.push({ role: "PARENT", email: order.payer_email, name: "Payer" });
 
     await dispatchMultiChannelNotification({
       eventType: "PAYMENT_COMPLETED",
       subject: `🧾 Payment Confirmed: Receipt ${order.reference_code || order.order_number} (${creditedHours} hrs credited)`,
-      message: `Dear Parent,\n\nYour Zelle payment of $${Number(order.amount_total).toFixed(2)} USD has been verified by the bank.\n\n${creditedHours} class hour(s) have been credited to ${student.name}'s account.\nCurrent Available Balance: ${balance} hour(s).\n\nYour official receipt has been attached.\n\n${s.institute_name}`,
-      recipients: [
-        { role: "PARENT", email: recipientEmail, name: "Parent" },
-        { role: "ADMIN", email: process.env.ADMIN_EMAIL || "tglbiz101@gmail.com", name: "Administrator" },
-      ],
+      message: `Dear ${student.name} / Parent,\n\nYour Zelle payment of $${Number(amountReceived ?? order.amount_total).toFixed(2)} USD has been verified by an administrator.\n\n${creditedHours} class hour(s) have been credited to ${student.name}'s account.\nCurrent Available Balance: ${balance} hour(s).\n\nYour official receipt has been attached.\n\n${s.institute_name}`,
+      recipients,
       attachments: [
         {
           filename: `Receipt_${order.reference_code || order.order_number}.html`,
@@ -768,6 +854,25 @@ export class BankReconciliationService {
         },
       ],
     }).catch(err => console.warn("Payment confirmed email notice:", err?.message));
+  }
+
+  public static async dispatchRejectedEmail(order: OrderRow, student: StudentInfo, reason: string): Promise<void> {
+    const s = getCachedInstituteSettings();
+    const recipients: Array<{ role: "STUDENT" | "PARENT" | "ADMIN"; email: string; name: string }> = [
+      { role: "ADMIN", email: process.env.ADMIN_EMAIL || "tglbiz101@gmail.com", name: "Administrator" },
+    ];
+    if (student.email) recipients.push({ role: "STUDENT", email: student.email, name: student.name });
+    for (const pe of student.parentEmails || []) {
+      if (pe) recipients.push({ role: "PARENT", email: pe, name: "Parent" });
+    }
+    if (order.payer_email) recipients.push({ role: "PARENT", email: order.payer_email, name: "Payer" });
+
+    await dispatchMultiChannelNotification({
+      eventType: "PAYMENT_COMPLETED",
+      subject: `Zelle Order Not Verified: ${order.reference_code || order.order_number} (${student.name})`,
+      message: `Dear ${student.name} / Parent,\n\nYour pending Zelle order ${order.reference_code || order.order_number} for ${order.course_name || "your course"} ($${Number(order.amount_total).toFixed(2)} USD) could not be verified and has been cancelled.\n\nReason: ${reason}\n\nNo class hours were credited. If you believe this is an error, please reply with your bank transfer confirmation.\n\n${s.institute_name}`,
+      recipients,
+    }).catch(err => console.warn("Payment rejected email notice:", err?.message));
   }
 
   public static async dispatchMismatchEmail(

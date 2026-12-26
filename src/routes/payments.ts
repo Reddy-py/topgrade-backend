@@ -27,14 +27,12 @@ import {
   BankReconciliationService,
   type BankCsvInputRow,
 } from "../services/bankReconciliationService.js";
-import { StripeService } from "../services/stripeService.js";
 import { getAvailablePaymentMethods, getPaymentSystemStatus } from "../services/paymentProvider.js";
 import { rateLimit } from "../middleware/rateLimit.js";
 
 const router = Router();
 
-// TASK 18 PART 6: Payments on Hold (default false)
-const PAYMENTS_ENABLED = process.env.PAYMENTS_ENABLED === "true";
+const isPaymentsEnabled = () => process.env.PAYMENTS_ENABLED === "true";
 
 const fail = (res: Response, err: any, fallback = 500) =>
   res.status(err?.status || fallback).json({ success: false, message: err?.message || "Something went wrong." });
@@ -69,7 +67,7 @@ const orderCreationRateLimit = rateLimit(5, 600_000);
  */
 router.get("/methods", async (_req, res): Promise<any> => {
   try {
-    if (!PAYMENTS_ENABLED) {
+    if (!isPaymentsEnabled()) {
       return res.json({
         success: true,
         methods: [],
@@ -102,101 +100,20 @@ router.get("/system-status", async (_req, res): Promise<any> => {
   }
 });
 
-// ───────────────────────── Card Flow (Stripe Hosted Checkout) ─────────────────────────
+// ───────────────────────── Removed Stripe Routes (410 Gone) ─────────────────────────
 
-/**
- * POST /api/payments/checkout-session
- * Creates an order with reference_code and redirects to hosted Stripe Checkout.
- * Price is calculated strictly on the SERVER via quoteEnrollment.
- */
-router.post("/checkout-session", orderCreationRateLimit, async (req, res): Promise<any> => {
-  try {
-    if (!PAYMENTS_ENABLED) {
-      return res.status(403).json({ success: false, message: "Payments not enabled yet" });
-    }
-    const user = userOf(req);
-    const { student_id, course_id, plan, quantity } = req.body || {};
+const stripeRemoved = (_req: Request, res: Response) =>
+  res.status(410).json({
+    success: false,
+    code: "STRIPE_REMOVED",
+    message:
+      "Stripe card payments have been removed. Please use Zelle (manual admin verification). Future card payments will use Chase Paymentech once configured.",
+  });
 
-    let targetStudentId = student_id;
-    if (!targetStudentId && user.role === "STUDENT") {
-      const scope = await getAccessScope(user);
-      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      const myId = Array.from(scope.studentKeys).find(k => uuidRegex.test(k));
-      if (myId) targetStudentId = myId;
-    }
-
-    if (!targetStudentId || !course_id) {
-      return res.status(400).json({ success: false, message: "student_id and course_id are required." });
-    }
-
-    if (user.role !== "ADMIN") {
-      const scope = await getAccessScope(user);
-      if (!allowsStudent(scope, String(targetStudentId))) {
-        return res.status(403).json({ success: false, message: "Forbidden: You may only purchase hours for yourself or your child." });
-      }
-    }
-
-    const session = await StripeService.createCheckout({
-      studentIdOrCode: String(targetStudentId),
-      courseIdOrName: String(course_id),
-      quantity: quantity !== undefined ? Number(quantity) : undefined,
-      plan: plan === "PACKAGE" ? "PACKAGE" : "HOURS",
-      payerEmail: user.email ?? null,
-      by: user.id,
-    });
-
-    return res.status(201).json({
-      success: true,
-      url: session.url,
-      sessionId: session.sessionId,
-      orderNumber: session.orderNumber,
-      referenceCode: session.referenceCode,
-      amountTotal: session.amountTotal,
-      currency: session.currency,
-    });
-  } catch (err: any) {
-    return fail(res, err, 400);
-  }
-});
-
-/**
- * POST /api/payments/verify-session
- * Return page verifies session with Stripe directly and credits hours once.
- */
-router.post("/verify-session", rateLimit(30, 60_000), async (req, res): Promise<any> => {
-  try {
-    const { session_id } = req.body || {};
-    if (!session_id) {
-      return res.status(400).json({ success: false, message: "session_id is required." });
-    }
-
-    const result = await StripeService.verifySession(String(session_id));
-    return res.json({
-      success: true,
-      paid: result.paid,
-      credited: result.credited,
-      balance: result.balance,
-      order: result.order,
-    });
-  } catch (err: any) {
-    return fail(res, err, 400);
-  }
-});
-
-/**
- * POST /api/payments/stripe-webhook
- * Public signed webhook for Stripe events. Rate limited, validates stripe-signature.
- */
-router.post("/stripe-webhook", async (req, res): Promise<any> => {
-  try {
-    const rawBody = (req as any).rawBody || req.body;
-    const sig = req.headers["stripe-signature"];
-    const outcome = await StripeService.handleWebhook(rawBody, sig);
-    return res.json({ received: true, ...outcome });
-  } catch (err: any) {
-    return res.status(err?.status || 400).json({ error: err?.message || "Webhook error" });
-  }
-});
+router.all(
+  ["/checkout-session", "/verify-session", "/stripe-webhook", "/stripe-refund", "/resolve-dispute"],
+  stripeRemoved
+);
 
 // ───────────────────────── Zelle Orders (Parent & Admin) ─────────────────────────
 
@@ -208,11 +125,12 @@ router.post("/stripe-webhook", async (req, res): Promise<any> => {
  */
 router.post("/zelle-order", orderCreationRateLimit, async (req, res): Promise<any> => {
   try {
-    if (!PAYMENTS_ENABLED) {
+    if (!isPaymentsEnabled()) {
       return res.status(403).json({ success: false, message: "Payments not enabled yet" });
     }
     const user = userOf(req);
-    const { student_id, course_id, plan, quantity } = req.body || {};
+    const { student_id, course_id, plan, quantity, hours } = req.body || {};
+    const resolvedQty = quantity !== undefined ? Number(quantity) : (hours !== undefined ? Number(hours) : undefined);
 
     let targetStudentId = student_id;
     if (!targetStudentId && user.role === "STUDENT") {
@@ -234,11 +152,11 @@ router.post("/zelle-order", orderCreationRateLimit, async (req, res): Promise<an
       }
     }
 
-    const { order, student, course } = await createOrder({
+    const { order, student } = await createOrder({
       studentIdOrCode: String(targetStudentId),
       courseIdOrName: String(course_id),
       plan: plan === "PACKAGE" ? "PACKAGE" : "HOURS",
-      quantity: quantity !== undefined ? Number(quantity) : undefined,
+      quantity: resolvedQty,
       provider: "ZELLE",
       status: "PENDING_PAYMENT",
       payerEmail: user.email ?? null,
@@ -250,7 +168,7 @@ router.post("/zelle-order", orderCreationRateLimit, async (req, res): Promise<an
 
     return res.status(201).json({
       success: true,
-      message: "Order placed. Please send Zelle payment from your bank app.",
+      message: "Zelle order created. Please send payment from your bank app with the reference code in the memo. Hours are credited after admin verification.",
       order,
       zelle: getZelleInstructions(order),
     });
@@ -277,7 +195,7 @@ router.get("/orders", async (req, res): Promise<any> => {
 
     if (req.query.provider) {
       const p = String(req.query.provider).toUpperCase();
-      if (p === "CARD" || p === "STRIPE") {
+      if (p === "CARD_HISTORICAL" || p === "CARD" || p === "STRIPE") {
         q = q.in("provider", ["STRIPE", "STRIPE_CARD"]);
       } else {
         q = q.eq("provider", p);
@@ -312,86 +230,34 @@ router.get("/orders", async (req, res): Promise<any> => {
       : { data: [] as any[] };
     const nameOf = new Map<string, any>((students || []).map((s: any) => [s.id, s]));
 
-    const enriched = rows.map(r => {
-      const stu = nameOf.get(r.student_id);
-      return {
-        ...r,
-        student_name: stu?.name || "",
-        student_code: stu?.student_id_code || "",
-        zelle: r.provider === "ZELLE" && r.status === "PENDING_PAYMENT" ? getZelleInstructions(r) : undefined,
-      };
-    });
+    const searchQuery = String(req.query.q || "").trim().toLowerCase();
+    const enriched = rows
+      .map(r => {
+        const stu = nameOf.get(r.student_id);
+        return {
+          ...r,
+          student_name: stu?.name || "",
+          student_code: stu?.student_id_code || "",
+          zelle:
+            r.provider === "ZELLE" && (r.status === "PENDING_PAYMENT" || r.status === "PENDING")
+              ? getZelleInstructions(r)
+              : undefined,
+        };
+      })
+      .filter(r => {
+        if (!searchQuery) return true;
+        return (
+          (r.student_name || "").toLowerCase().includes(searchQuery) ||
+          (r.student_code || "").toLowerCase().includes(searchQuery) ||
+          (r.order_number || "").toLowerCase().includes(searchQuery) ||
+          (r.reference_code || "").toLowerCase().includes(searchQuery) ||
+          (r.payer_email || "").toLowerCase().includes(searchQuery)
+        );
+      });
 
     return res.json({ success: true, data: enriched });
   } catch (err: any) {
     return fail(res, err);
-  }
-});
-
-/**
- * POST /api/payments/stripe-refund
- * Admin issues a full or partial refund for a card order with mandatory reason.
- * Zelle orders are strictly blocked.
- */
-router.post("/stripe-refund", async (req, res): Promise<any> => {
-  try {
-    if (!PAYMENTS_ENABLED) {
-      return res.status(403).json({ success: false, message: "Payments not enabled yet" });
-    }
-    const user = userOf(req);
-    if (user.role !== "ADMIN") {
-      return res.status(403).json({ success: false, message: "Forbidden: Admin access required." });
-    }
-
-    const { order_id, amount, reason } = req.body || {};
-    if (!order_id || !reason) {
-      return res.status(400).json({ success: false, message: "order_id and a mandatory reason are required." });
-    }
-
-    const result = await StripeService.processRefund({
-      orderId: String(order_id),
-      amount: amount !== undefined ? Number(amount) : undefined,
-      reason: String(reason),
-      adminId: user.id,
-    });
-
-    return res.json({
-      message: `Refund of $${result.refundedAmount.toFixed(2)} processed. ${result.hoursDeducted} hour(s) deducted from student balance.`,
-      ...result,
-    });
-  } catch (err: any) {
-    return fail(res, err, 400);
-  }
-});
-
-/**
- * POST /api/payments/resolve-dispute
- * Admin clears a payment dispute flag after resolution with cardholder.
- */
-router.post("/resolve-dispute", async (req, res): Promise<any> => {
-  try {
-    const user = userOf(req);
-    if (user.role !== "ADMIN") {
-      return res.status(403).json({ success: false, message: "Forbidden: Admin access required." });
-    }
-
-    const { order_id, note } = req.body || {};
-    if (!order_id) {
-      return res.status(400).json({ success: false, message: "order_id is required." });
-    }
-
-    const result = await StripeService.resolveDispute({
-      orderId: String(order_id),
-      note: String(note || "Resolved by administrator"),
-      adminId: user.id,
-    });
-
-    return res.json({
-      success: true,
-      message: "Dispute cleared. Family purchase privileges have been restored.",
-    });
-  } catch (err: any) {
-    return fail(res, err, 400);
   }
 });
 
@@ -613,6 +479,15 @@ router.post("/reconciliation/import-csv", async (req, res): Promise<any> => {
     const user = userOf(req);
     if (user.role !== "ADMIN") return res.status(403).json({ success: false, message: "Admin access required." });
 
+    if (process.env.ENABLE_BANK_CSV_IMPORT !== "true") {
+      return res.status(503).json({
+        success: false,
+        code: "BANK_CSV_IMPORT_DISABLED",
+        message:
+          "Bank CSV reconciliation is currently disabled until live bank_transactions schema is applied and verified. Please verify Zelle deposits manually in your bank app.",
+      });
+    }
+
     const { csvText, mapping } = req.body || {};
     if (!csvText || typeof csvText !== "string") {
       return res.status(400).json({ success: false, message: "CSV content is required." });
@@ -644,29 +519,43 @@ router.post("/reconciliation/confirm", async (req, res): Promise<any> => {
     const user = userOf(req);
     if (user.role !== "ADMIN") return res.status(403).json({ success: false, message: "Admin access required." });
 
-    const {
-      orderId,
-      bankTransactionId,
-      amountReceived,
-      isPartial,
-      creditHours,
-      mismatchNote,
-      isManual,
-    } = req.body || {};
+    const body = req.body || {};
+    const orderId = body.orderId ?? body.order_id;
+    const bankTransactionId = body.bankTransactionId ?? body.bank_tx_id ?? body.bankReference ?? null;
+    const amountReceived = body.amountReceived ?? body.amount_received;
+    const isPartial = Boolean(body.isPartial ?? body.is_partial);
+    const rawCreditHours = body.creditHours ?? body.partial_hours;
+    const creditHours =
+      rawCreditHours !== undefined && rawCreditHours !== null && String(rawCreditHours).trim() !== ""
+        ? Number(rawCreditHours)
+        : null;
+    const mismatchNote = String(body.mismatchNote ?? body.mismatch_note ?? body.verificationNote ?? body.note ?? "").trim();
+    const payerName = body.payerName ?? body.payer_name ?? null;
+    const paymentDate = body.paymentDate ?? body.payment_date ?? null;
+    const isManual = body.isManual !== undefined ? Boolean(body.isManual) : (body.is_manual !== undefined ? Boolean(body.is_manual) : !bankTransactionId);
 
-    if (!orderId || amountReceived === undefined) {
-      return res.status(400).json({ success: false, message: "orderId and amountReceived are required." });
+    if (!orderId || amountReceived === undefined || Number.isNaN(Number(amountReceived)) || Number(amountReceived) <= 0) {
+      return res.status(400).json({ success: false, message: "orderId and a positive amountReceived are required." });
+    }
+    if (!mismatchNote) {
+      return res.status(400).json({
+        success: false,
+        message: "A mandatory verification note is required to confirm a Zelle payment.",
+      });
     }
 
     const result = await BankReconciliationService.confirmPayment({
       orderId: String(orderId),
-      bankTransactionId: bankTransactionId ? String(bankTransactionId) : null,
+      bankTransactionId: bankTransactionId ? String(bankTransactionId).trim() : null,
       adminId: user.id,
+      adminLabel: user.email || user.id,
       amountReceived: Number(amountReceived),
-      isPartial: Boolean(isPartial),
-      creditHours: creditHours !== undefined && creditHours !== null ? Number(creditHours) : null,
-      mismatchNote: mismatchNote ? String(mismatchNote).trim() : null,
-      isManual: Boolean(isManual),
+      isPartial,
+      creditHours,
+      mismatchNote,
+      payerName: payerName ? String(payerName).trim() : null,
+      paymentDate: paymentDate ? String(paymentDate).trim() : null,
+      isManual,
     });
 
     return res.json(result);
@@ -768,6 +657,10 @@ router.post("/manual-credit", async (req, res): Promise<any> => {
     if (!["ZELLE", "CASH", "BANK_TRANSFER", "CHEQUE", "OTHER"].includes(provider)) {
       return res.status(400).json({ success: false, message: "Method must be CASH, BANK_TRANSFER, CHEQUE, ZELLE or OTHER." });
     }
+    const cleanNote = String(note || "").trim();
+    if (!cleanNote) {
+      return res.status(400).json({ success: false, message: "A mandatory reason note is required for manual payment credits." });
+    }
 
     const { order } = await createOrder({
       studentIdOrCode: String(student_id || ""),
@@ -776,11 +669,11 @@ router.post("/manual-credit", async (req, res): Promise<any> => {
       provider,
       providerRef: reference ? String(reference).trim() : null,
       status: "PENDING_PAYMENT",
-      note: note ? String(note).slice(0, 300) : null,
-      by: user.id,
+      note: cleanNote.slice(0, 300),
+      by: user.email || user.id,
     });
 
-    const r = await fulfillOrder(order, user.id);
+    const r = await fulfillOrder(order, user.email || user.id);
     return res.status(201).json({
       success: true,
       message: `${order.quantity} hour(s) added for ${order.course_name}.`,
@@ -1004,11 +897,7 @@ router.post("/bank-webhook", async (req, res): Promise<any> => {
     const payload = req.body || {};
     const items = Array.isArray(payload) ? payload : (payload.transactions || [payload]);
 
-    const settings = getCachedInstituteSettings();
-    const autoConfirm = Boolean(settings.auto_confirm_strong_matches);
-
     let inserted = 0;
-    const autoConfirmedOrders: string[] = [];
 
     for (const item of items) {
       const date = item.date || item.transaction_date || new Date().toISOString().slice(0, 10);
@@ -1035,36 +924,14 @@ router.post("/bank-webhook", async (req, res): Promise<any> => {
 
       if (!error && newTx) {
         inserted++;
-
-        // Only auto-confirm if explicitly enabled by admin
-        if (autoConfirm) {
-          // Check for exact amount + reference code match within validity
-          const { data: matchedOrder } = await supabaseAdmin
-            .from("token_orders")
-            .select("*")
-            .eq("status", "PENDING_PAYMENT")
-            .gt("expires_at", new Date().toISOString())
-            .maybeSingle();
-
-          if (matchedOrder && matchedOrder.reference_code && memo.toUpperCase().includes(matchedOrder.reference_code.toUpperCase())) {
-            if (Math.abs(Number(matchedOrder.amount_total) - amount) < 0.01) {
-              await BankReconciliationService.confirmPayment({
-                orderId: matchedOrder.id,
-                bankTransactionId: newTx.id,
-                adminId: "AUTO_CONFIRM_WEBHOOK",
-                amountReceived: amount,
-              });
-              autoConfirmedOrders.push(matchedOrder.order_number);
-            }
-          }
-        }
       }
     }
 
+    // Automatic payment confirmation is explicitly disabled: all bank deposits require manual admin review.
     return res.status(200).json({
       received: true,
       inserted,
-      autoConfirmedOrders,
+      autoConfirmedOrders: [],
     });
   } catch (err: any) {
     return res.status(400).json({ received: false, message: err?.message || "Invalid payload." });

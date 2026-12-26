@@ -3,6 +3,15 @@ import { getCachedInstituteSettings, instituteAddress } from "./instituteSetting
 import { getPrimaryAdminEmail } from "../config/adminConfig.js";
 import { isRealEmail } from "../constants/domains.js";
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export interface ReceiptDataInput {
   receiptNumber: string;
   orderNumber: string;
@@ -79,20 +88,20 @@ export class ReceiptPdfService {
     <div class="grid">
       <div class="meta-card">
         <div class="meta-title">Student &amp; Parent Details</div>
-        <div><strong>Student Name:</strong> ${data.studentName}</div>
-        <div><strong>Student ID:</strong> ${data.studentCode}</div>
-        <div><strong>Parent Name:</strong> ${data.parentName || "Parent / Guardian"}</div>
-        <div><strong>Email:</strong> ${data.studentEmail}</div>
+        <div><strong>Student Name:</strong> ${escapeHtml(data.studentName)}</div>
+        <div><strong>Student ID:</strong> ${escapeHtml(data.studentCode)}</div>
+        <div><strong>Parent Name:</strong> ${escapeHtml(data.parentName || "Parent / Guardian")}</div>
+        <div><strong>Email:</strong> ${escapeHtml(data.studentEmail)}</div>
       </div>
 
       <div class="meta-card">
         <div class="meta-title">Transaction &amp; Payer Metadata</div>
-        <div><strong>Order Ref:</strong> ${data.orderNumber}</div>
-        <div><strong>Payment Date:</strong> ${new Date(data.paymentDate).toLocaleDateString()}</div>
-        <div><strong>Payment Method:</strong> ${data.paymentMethod}</div>
-        <div><strong>Payer Tagging:</strong> ${data.payerClassification || "Direct Payment"}</div>
-        ${data.chequeNumber ? `<div><strong>Cheque No:</strong> ${data.chequeNumber} (${data.bankName || "Bank"})</div>` : ""}
-        ${data.bankUtRef ? `<div><strong>UTR Ref:</strong> ${data.bankUtRef}</div>` : ""}
+        <div><strong>Order Ref:</strong> ${escapeHtml(data.orderNumber)}</div>
+        <div><strong>Payment Date:</strong> ${escapeHtml(new Date(data.paymentDate).toLocaleDateString())}</div>
+        <div><strong>Payment Method:</strong> ${escapeHtml(data.paymentMethod)}</div>
+        <div><strong>Payer Tagging:</strong> ${escapeHtml(data.payerClassification || "Direct Payment")}</div>
+        ${data.chequeNumber ? `<div><strong>Cheque No:</strong> ${escapeHtml(data.chequeNumber)} (${escapeHtml(data.bankName || "Bank")})</div>` : ""}
+        ${data.bankUtRef ? `<div><strong>UTR Ref:</strong> ${escapeHtml(data.bankUtRef)}</div>` : ""}
       </div>
     </div>
 
@@ -107,7 +116,7 @@ export class ReceiptPdfService {
       </thead>
       <tbody>
         <tr>
-          <td>${data.courseName}</td>
+          <td>${escapeHtml(data.courseName)}</td>
           <td>${data.pricingModel === "HOURLY_CREDIT_PACKAGE" ? "Hourly Credit Package" : "Fixed Course Package"}</td>
           <td>${data.purchasedHours ? `${data.purchasedHours} Paid Class Credits` : "Full Term"}</td>
           <td>$${data.grossAmount.toFixed(2)}</td>

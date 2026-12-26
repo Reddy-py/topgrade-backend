@@ -142,7 +142,6 @@ app.post("/api/leads/public", PUBLIC_FORM_LIMIT);
 app.post("/api/admissions/inquiry", PUBLIC_FORM_LIMIT);
 app.post("/api/admissions/register", PUBLIC_FORM_LIMIT);
 app.post("/api/payments/bank-webhook", WEBHOOK_LIMIT);
-app.post("/api/payments/stripe-webhook", WEBHOOK_LIMIT);
 app.post("/api/payment-requests/trials/book", PUBLIC_FORM_LIMIT);
 app.use("/api/unsubscribe", PUBLIC_FORM_LIMIT, unsubscribeRouter);
 
@@ -178,15 +177,15 @@ app.use("/api/fees", routeGuard("fees", [
   { method: "POST", path: /^\/pay\/?$/, permission: "fees.pay" },
 ]));
 app.use("/api/payments", routeGuard("payments", [
-  { method: "POST", path: /^\/(bank-webhook|stripe-webhook)\/?$/, permission: "PUBLIC" },
-  { method: "GET", path: /^\/(methods|system-status)\/?$/, permission: "PUBLIC" },
-  { method: "POST", path: /^\/(zelle-order|checkout-session|verify-session)\/?$/, permission: "fees.pay" },
+  { method: "POST", path: /^\/bank-webhook\/?$/, permission: "PUBLIC" },
+  { method: "GET", path: /^\/methods\/?$/, permission: "PUBLIC" },
+  { method: "POST", path: /^\/zelle-order\/?$/, permission: "fees.pay" },
   { method: "GET", path: /^\/teacher-roster\/?$/, permission: "attendance.create" },
   { method: "GET", path: /^\/receipt\//, permission: "receipts.view" },
   { method: "GET", path: /^\/(balance|ledger)\//, permission: "fees.view" },
   { method: "GET", path: /^\/orders(\/[^/]+)?\/?$/, permission: "fees.view" },
   { method: "POST", path: /^\/orders\/[^/]+\/(cancel|resend-instructions)\/?$/, permission: "fees.view" },
-  // Admin-only endpoints: /reconciliation/*, /orders/:id/confirm, /orders/:id/reject, /stripe-refund, /resolve-dispute, /daily-summary, /manual-credit, /adjust use default: payments.create (admin only)
+  // Admin-only endpoints: /system-status, /reconciliation/*, /orders/:id/confirm, /orders/:id/reject, /daily-summary, /manual-credit, /adjust use default: payments.create (admin only)
 ]));
 app.use("/api/session-qr", routeGuard("attendance", [
   { method: "POST", path: /^\/student-scan\/?$/, permission: "attendance.view" },
@@ -227,7 +226,6 @@ app.use("/api/course-packages", routeGuard("courses", [
 ]), coursePackagesRouter);
 app.use("/api/tokens", routeGuard("payments.create", [
   { method: "GET", path: /^\/student\/[^/]+\/(balance|ledger)\/?$/, permission: "fees.view" },
-  { method: "POST", path: /^\/purchase\/?$/, permission: "fees.pay" },
 ]));
 app.get("/api/tokens/student/:studentId/balance", requireOwnStudent("param:studentId"));
 app.get("/api/tokens/student/:studentId/ledger", requireOwnStudent("param:studentId"));

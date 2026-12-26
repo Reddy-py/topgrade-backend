@@ -599,13 +599,11 @@ export function buildReceiptData(order: OrderRow, student: StudentInfo): Receipt
     totalPayable: Number(order.amount_received ?? order.amount_total),
     paymentMethod:
       order.provider === "ZELLE"
-        ? "Zelle (Bank Verified)"
+        ? "Zelle (Admin Verified)"
         : (order.provider === "STRIPE" || order.provider === "STRIPE_CARD")
         ? (order.card_brand && order.card_last4
-            ? `Card (${order.card_brand.toUpperCase()} •••• ${order.card_last4})`
-            : "Card")
-        : order.provider_ref === "INSTANT_TOKEN_PORTAL"
-        ? "Instant Token Checkout"
+            ? `Card - Historical (${order.card_brand.toUpperCase()} •••• ${order.card_last4})`
+            : "Card (Historical)")
         : order.provider,
     paymentDate: order.paid_at || order.created_at,
   } as ReceiptDataInput;
