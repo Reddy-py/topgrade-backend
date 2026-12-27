@@ -774,41 +774,44 @@ async function broadcastCourseLifecycleEmail(
 ): Promise<void> {
   try {
     const adminEmail = getPrimaryAdminEmail();
+    const isAdded = action === "ADDED";
     const recipients: Array<{ role: "ADMIN" | "STUDENT" | "PARENT"; email: string; name: string }> = [
       { role: "ADMIN", email: adminEmail, name: "TopGrade Administrator" }
     ];
-    const seen = new Set<string>([adminEmail.toLowerCase()]);
 
-    const { data: students } = await supabaseAdmin
-      .from("students")
-      .select("name, email, parent_emails, status");
+    // On course creation: automatic email to ADMIN only (tglbiz101@gmail.com)
+    if (!isAdded) {
+      const seen = new Set<string>([adminEmail.toLowerCase()]);
+      const { data: students } = await supabaseAdmin
+        .from("students")
+        .select("name, email, parent_emails, status");
 
-    for (const stu of (students || []) as any[]) {
-      const st = String(stu.status || "ACTIVE").toUpperCase();
-      if (st === "INACTIVE" || st === "ARCHIVED" || st === "DELETED") continue;
+      for (const stu of (students || []) as any[]) {
+        const st = String(stu.status || "ACTIVE").toUpperCase();
+        if (st === "INACTIVE" || st === "ARCHIVED" || st === "DELETED") continue;
 
-      const own = String(stu.email || "").trim().toLowerCase();
-      if (own && isRealEmail(own) && !seen.has(own)) {
-        seen.add(own);
-        recipients.push({ role: "STUDENT", email: own, name: stu.name || "Student" });
-      }
-      if (Array.isArray(stu.parent_emails)) {
-        for (const pe of stu.parent_emails) {
-          const p = String(pe || "").trim().toLowerCase();
-          if (p && isRealEmail(p) && !seen.has(p)) {
-            seen.add(p);
-            recipients.push({ role: "PARENT", email: p, name: `Parent of ${stu.name || "Student"}` });
+        const own = String(stu.email || "").trim().toLowerCase();
+        if (own && isRealEmail(own) && !seen.has(own)) {
+          seen.add(own);
+          recipients.push({ role: "STUDENT", email: own, name: stu.name || "Student" });
+        }
+        if (Array.isArray(stu.parent_emails)) {
+          for (const pe of stu.parent_emails) {
+            const p = String(pe || "").trim().toLowerCase();
+            if (p && isRealEmail(p) && !seen.has(p)) {
+              seen.add(p);
+              recipients.push({ role: "PARENT", email: p, name: `Parent of ${stu.name || "Student"}` });
+            }
           }
         }
       }
     }
 
-    const isAdded = action === "ADDED";
     const subject = isAdded
-      ? `📚 New Course Added: ${courseName} (${courseCode})`
+      ? `📚 New Course Created: ${courseName} (${courseCode})`
       : `Course Discontinued: ${courseName} (${courseCode})`;
     const message = isAdded
-      ? `Hello,\n\nTopGrade Learning has added a new course to the curriculum:\n\n• Course Name: ${courseName}\n• Course Code: ${courseCode}\n• Category: ${category || "General"}\n• Pricing: $1.00 / hour token (Continuous — No End Date)\n\nSign in to TopGrade CRM to purchase tokens on Fees and register for upcoming class schedules on Schedule.`
+      ? `New course created:\n\n• Course: ${courseName} (${courseCode})\n• Category: ${category || "General"}`
       : `Hello,\n\nPlease note that the course '${courseName}' (${courseCode}) has been removed from TopGrade Learning and is no longer available.\n\nIf you have any questions regarding active schedules or course tokens, please contact TopGrade Administration.`;
 
     await dispatchMultiChannelNotification({
@@ -818,8 +821,17 @@ async function broadcastCourseLifecycleEmail(
       escapeMessage: true,
       recipients: recipients as any
     });
+
+    await logEmail(
+      isAdded ? "COURSE_CREATED" : "COURSE_REMOVED",
+      courseCode || courseName,
+      instituteToday(),
+      recipients.map(r => r.email),
+      subject,
+      "sent"
+    );
   } catch (err: any) {
-    console.warn(`[COURSES] Broadcast email (${action}) notice:`, err?.message);
+    console.warn(`[COURSES] Lifecycle email (${action}) notice:`, err?.message);
   }
 }
 

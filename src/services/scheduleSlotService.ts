@@ -5,6 +5,10 @@ import { applyTokens, getBalances } from "./tokenService.js";
 import { generateSequentialCode } from "../utils/idGenerator.js";
 import { isStudentAcceptedForCourse } from "./courseRegistrationService.js";
 import { sendScheduleClassEvent } from "./eventEmailService.js";
+import { dispatchMultiChannelNotification } from "./notificationService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { logEmail } from "./emailLog.js";
+import { instituteToday } from "./instituteTime.js";
 
 const inMemoryScheduleStore: any[] = [];
 
@@ -723,9 +727,135 @@ export class ScheduleSlotService {
         course_id: effectiveSlot.course_id,
         teacher_id: effectiveSlot.teacher_id,
         duration_hours: durationHours,
-        max_capacity: maxStudents
+        max_capacity: maxStudents,
+        session_type: effectiveSessionType,
+        assigned_student_id: assignedStudentId
       }
     });
+
+    // Automatic schedule-created notifications:
+    // - Always: assigned teacher (if real email) + admin (tglbiz101@gmail.com)
+    // - If PRIVATE 1-on-1: + assigned student (if real email)
+    // - If GROUP: + all active students holding > 0 credits for this course
+    try {
+      const isRealAddr = (e?: string | null) =>
+        Boolean(e && e.includes("@") && !e.toLowerCase().endsWith("@login.topgrade.local") && !e.toLowerCase().endsWith(".local"));
+      const esc = (v: unknown) =>
+        String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+      const recipients: Array<{ role: "TEACHER" | "STUDENT" | "ADMIN"; email: string; name: string }> = [];
+      const seen = new Set<string>();
+      const skippedRecipients: Array<{ role: string; name?: string; reason: string }> = [];
+      const addRec = (role: "TEACHER" | "STUDENT" | "ADMIN", email?: string | null, name?: string) => {
+        const clean = String(email || "").trim().toLowerCase();
+        if (!clean || !isRealAddr(clean)) {
+          skippedRecipients.push({ role, name: name || role, reason: "No real email on file" });
+          return;
+        }
+        if (seen.has(clean)) return;
+        seen.add(clean);
+        recipients.push({ role, email: clean, name: name || role });
+      };
+
+      // 1. Admin always
+      addRec("ADMIN", getPrimaryAdminEmail(), "Administrator");
+
+      // 2. Teacher (if assigned)
+      let resolvedTeacherEmail = "";
+      if (!isOpen && effectiveSlot.teacher_id) {
+        try {
+          const { data: tchRow } = await supabaseAdmin
+            .from("teachers")
+            .select("name, email")
+            .eq("id", effectiveSlot.teacher_id)
+            .maybeSingle();
+          resolvedTeacherEmail = String(tchRow?.email || "");
+          addRec("TEACHER", resolvedTeacherEmail, tchRow?.name || effectiveSlot.teacher_name || "Teacher");
+        } catch {
+          skippedRecipients.push({ role: "TEACHER", name: effectiveSlot.teacher_name || "Teacher", reason: "Teacher lookup failed" });
+        }
+      }
+
+      // 3. Students based on session type
+      if (effectiveSessionType === "PRIVATE") {
+        if (assignedStudentId) {
+          try {
+            const { data: stuRow } = await supabaseAdmin
+              .from("students")
+              .select("name, email")
+              .eq("id", assignedStudentId)
+              .maybeSingle();
+            addRec("STUDENT", stuRow?.email, stuRow?.name || assignedStudentName || "Student");
+          } catch {
+            skippedRecipients.push({ role: "STUDENT", name: assignedStudentName || "Student", reason: "Student lookup failed" });
+          }
+        }
+      } else {
+        // GROUP: notify all active students holding > 0 credits for this course
+        try {
+          const { data: walletRows } = await supabaseAdmin
+            .from("token_wallets")
+            .select("student_id, balance")
+            .eq("course_id", effectiveSlot.course_id);
+          const creditStudentIds = Array.from(
+            new Set(
+              (walletRows || [])
+                .filter((w: any) => Number(w.balance || 0) > 0 && w.student_id)
+                .map((w: any) => String(w.student_id))
+            )
+          );
+          if (creditStudentIds.length > 0) {
+            const { data: stuRows } = await supabaseAdmin
+              .from("students")
+              .select("id, name, email, status")
+              .in("id", creditStudentIds);
+            for (const s of (stuRows || []) as any[]) {
+              const st = String(s.status || "ACTIVE").toUpperCase();
+              if (st === "INACTIVE" || st === "ARCHIVED" || st === "DELETED") continue;
+              addRec("STUDENT", s.email, s.name || "Student");
+            }
+          }
+        } catch (wErr: any) {
+          console.warn("[ScheduleCreatedEmail] Group wallet lookup notice:", wErr?.message);
+        }
+      }
+
+      if (recipients.length > 0) {
+        const typeLabel = effectiveSessionType === "PRIVATE" ? "Private 1-on-1 Class" : "Group Class";
+        const subject = `📅 ${typeLabel} Scheduled: ${effectiveSlot.course_name} (${effectiveSlot.day_of_week} ${effectiveSlot.time_slot})`;
+        const lines = [
+          `<li><strong>Course:</strong> ${esc(effectiveSlot.course_name)}</li>`,
+          `<li><strong>Type:</strong> ${effectiveSessionType === "PRIVATE" ? "1-on-1 Private Tutoring" : `Group (max ${maxStudents})`}</li>`,
+          `<li><strong>Day &amp; Time:</strong> ${esc(effectiveSlot.day_of_week)} ${esc(effectiveSlot.time_slot)}</li>`,
+          effectiveSlot.teacher_name ? `<li><strong>Teacher:</strong> ${esc(effectiveSlot.teacher_name)}</li>` : "",
+          effectiveSessionType === "PRIVATE" && assignedStudentName ? `<li><strong>Student:</strong> ${esc(assignedStudentName)}</li>` : "",
+          effectiveSlot.room ? `<li><strong>Room:</strong> ${esc(effectiveSlot.room)}</li>` : ""
+        ].filter(Boolean).join("");
+        const message = `<strong>${esc(typeLabel)} Scheduled</strong><br><ul style="margin:8px 0;padding-left:18px;line-height:1.6;">${lines}</ul>`;
+
+        await dispatchMultiChannelNotification({
+          eventType: "ADMISSION_APPROVED",
+          subject,
+          message,
+          escapeMessage: false,
+          recipients
+        });
+
+        await logEmail(
+          "SCHEDULE_CREATED",
+          effectiveSlot.id,
+          instituteToday(),
+          recipients.map(r => r.email),
+          subject,
+          "sent",
+          undefined,
+          `${typeLabel} — ${effectiveSlot.course_name} (${effectiveSlot.day_of_week} ${effectiveSlot.time_slot})`,
+          { sessionType: effectiveSessionType, skippedRecipients }
+        );
+      }
+    } catch (emailErr: any) {
+      console.warn("[ScheduleCreatedEmail] Notice:", emailErr?.message);
+    }
 
     const createdList = await this.listSlots({ course_id: effectiveSlot.course_id });
     const enriched = createdList.find(s => s.id === effectiveSlot.id);

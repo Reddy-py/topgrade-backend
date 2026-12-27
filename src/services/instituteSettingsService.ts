@@ -111,7 +111,7 @@ const DEFAULT_INSTITUTE_SETTINGS: InstituteSettings = {
   zelle_enabled: true,
   self_enrollment_mode: "REQUEST",
   // TASK 22 Automation Rollout Safety Defaults (Default OFF)
-  low_hours_emails: false,
+  low_hours_emails: true,
   payment_reminders: false,
   trial_automation: false,
   waitlist: false,

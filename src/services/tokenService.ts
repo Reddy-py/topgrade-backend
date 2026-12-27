@@ -4,6 +4,67 @@ import { quoteEnrollment, type EnrollmentPlan } from "./pricing.js";
 import { generateReferenceCode } from "./bankReconciliationService.js";
 import { getCachedInstituteSettings, instituteAddress } from "./instituteSettingsService.js";
 import { inMemoryStudentStore } from "./studentService.js";
+import { dispatchMultiChannelNotification } from "./notificationService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { claimEmail, finishEmail, statusFromDispatch } from "./emailLog.js";
+import { instituteToday } from "./instituteTime.js";
+
+/**
+ * Automatic reminder when a student's credit balance for a course is <= LOW_TOKEN_LIMIT (2).
+ * Always sends to BOTH the student (if real email on file) AND admin (tglbiz101@gmail.com),
+ * deduplicated once per (student, course, day).
+ */
+async function notifyLowCreditsIfNeeded(studentId: string, courseId: string, balance: number): Promise<void> {
+  if (balance > LOW_TOKEN_LIMIT) return;
+  try {
+    const today = instituteToday();
+    const adminEmail = getPrimaryAdminEmail();
+    const [stu, crs] = await Promise.all([findStudent(studentId), findCourse(courseId)]);
+    const studentName = stu?.name || "Student";
+    const courseName = crs?.name || "Course";
+
+    const isReal = (e?: string | null) =>
+      Boolean(e && e.includes("@") && !e.toLowerCase().endsWith("@login.topgrade.local") && !e.toLowerCase().endsWith(".local"));
+
+    const recipients: Array<{ role: "STUDENT" | "ADMIN"; email: string; name: string }> = [];
+    if (stu?.email && isReal(stu.email)) {
+      recipients.push({ role: "STUDENT", email: stu.email.toLowerCase(), name: studentName });
+    }
+    if (isReal(adminEmail) && !recipients.some(r => r.email === adminEmail.toLowerCase())) {
+      recipients.push({ role: "ADMIN", email: adminEmail, name: "Administrator" });
+    }
+    if (recipients.length === 0) return;
+
+    const subject = `⚠️ Low Credits Reminder: ${studentName} — ${balance} credit(s) left (${courseName})`;
+    const claimId = await claimEmail(
+      "LOW_HOURS_ALERT",
+      `${studentId}:${courseId}`,
+      today,
+      recipients.map(r => r.email),
+      subject
+    );
+    if (!claimId) return; // Already reminded today for this student + course
+
+    const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const message =
+      `<strong>Low Credit Reminder</strong><br><ul style="margin:8px 0;padding-left:18px;line-height:1.6;">` +
+      `<li><strong>Student:</strong> ${esc(studentName)}${stu?.code ? ` (${esc(stu.code)})` : ""}</li>` +
+      `<li><strong>Course:</strong> ${esc(courseName)}</li>` +
+      `<li><strong>Remaining Credits:</strong> <strong>${balance}</strong></li>` +
+      `</ul>Please add credits on the Fees page to avoid class interruptions.`;
+
+    const res = await dispatchMultiChannelNotification({
+      eventType: "PAYMENT_COMPLETED",
+      subject,
+      message,
+      escapeMessage: false,
+      recipients
+    });
+    await finishEmail(claimId, statusFromDispatch(res), res.failures.join("; ") || undefined);
+  } catch (err: any) {
+    console.warn("[LowCreditReminder] Notice:", err?.message);
+  }
+}
 
 /**
  * Class tokens. One class = one token, kept per student per course.
@@ -81,7 +142,7 @@ export async function findStudent(idOrCode: string): Promise<StudentInfo | null>
   if (!key) return null;
   try {
     const q = supabaseAdmin.from("students").select("id, name, student_id_code, email, parent_emails");
-    const { data } = await (isUuid(key) ? q.eq("id", key) : q.eq("student_id_code", key)).maybeSingle();
+    const { data } = await (isUuid(key) ? q.eq("id", key) : q.or(`id.eq.${key},student_id_code.eq.${key}`)).maybeSingle();
     if (data) {
       return {
         id: data.id as string,
@@ -118,7 +179,11 @@ export async function applyTokens(p: {
     });
     if (!error && data) {
       const row = Array.isArray(data) ? data[0] : data;
-      return { applied: !!row?.out_applied, balance: Number(row?.out_balance ?? 0) };
+      const out = { applied: !!row?.out_applied, balance: Number(row?.out_balance ?? 0) };
+      if (out.applied && p.delta < 0 && out.balance <= LOW_TOKEN_LIMIT) {
+        await notifyLowCreditsIfNeeded(p.studentId, p.courseId, out.balance);
+      }
+      return out;
     }
     if (error) {
       console.warn("token_apply RPC notice (applying resilient fallback):", error.message);
@@ -242,7 +307,11 @@ export async function applyTokens(p: {
     if (!newBalance) newBalance = mem.purchasedHours;
   }
 
-  return { applied: true, balance: newBalance || Math.max(0, p.delta) };
+  const finalBalance = newBalance || Math.max(0, p.delta);
+  if (p.delta < 0 && finalBalance <= LOW_TOKEN_LIMIT) {
+    await notifyLowCreditsIfNeeded(p.studentId, p.courseId, finalBalance);
+  }
+  return { applied: true, balance: finalBalance };
 }
 
 // ------------------------------------------------------------------ balances

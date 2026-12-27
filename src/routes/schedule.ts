@@ -431,26 +431,8 @@ export const createScheduleSlotHandler = async (req: Request, res: Response): Pr
       students
     });
 
-    // Send Class Schedule Email to Parents and Students
-    if (students && Array.isArray(students) && students.length > 0) {
-      void sendScheduleClassEvent({
-        actionType: "CLASS_CREATED",
-        courseName: course_name,
-        dayOfWeek: daysList[0],
-        timeSlot: createdSlot.time_slot,
-        room: createdSlot.room,
-        locationName: createdSlot.location,
-        locationAddress: createdSlot.location_address,
-        teacherName: teacher_name,
-        teacherEmail: (createdSlot as any).teacher_email,
-        students: students.map((st: any) => ({
-          id: st.student_id,
-          name: st.student_name,
-          email: st.student_email || st.email,
-          parentEmails: st.parent_email ? [st.parent_email] : st.parent_emails
-        }))
-      }).catch(e => console.warn("Email dispatch note:", e));
-    }
+    // Schedule-created emails (Teacher + Admin, Private Student or Group credit-holders)
+    // are dispatched centrally inside ScheduleSlotService.createSlot().
 
     return res.status(201).json({
       success: true,
