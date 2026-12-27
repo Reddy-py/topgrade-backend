@@ -474,13 +474,11 @@ async function notifyTeacherUpdated(
   const teacherEmail = afterTeacher.email || beforeTeacher?.email;
   const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
 
-  const listHtml = `
-    <ul style="margin:8px 0;padding-left:20px;line-height:1.6;">
-      ${changes.map(c => `<li><strong>${c.label}:</strong> <span style="text-decoration:line-through;color:#94a3b8;">${c.before}</span> &rarr; <span style="color:#004ac6;font-weight:600;">${c.after}</span></li>`).join("")}
-    </ul>
-  `;
-  const message = `Faculty profile for <strong>${teacherName}</strong> was updated on ${today}.<br><br><strong>Changes recorded:</strong><br>${listHtml}<br>If you did not request or expect these changes, please review the faculty directory in the portal.`;
-  const subject = `Faculty Profile Updated: ${teacherName}`;
+  const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const changedLabels = changes.map(c => c.label).join(", ");
+  const listHtml = `<ul style="margin:8px 0;padding-left:18px;line-height:1.6;">${changes.map(c => `<li><strong>${esc(c.label)}:</strong> ${esc(c.before)} &rarr; <strong>${esc(c.after)}</strong></li>`).join("")}</ul>`;
+  const message = `<strong>Teacher updated:</strong> ${esc(teacherName)}<br>${listHtml}`;
+  const subject = `Teacher Updated: ${teacherName} (${changedLabels})`;
 
   const recipients: Array<{ role: "TEACHER" | "ADMIN"; email: string; name: string; phone: string }> = [];
   if (teacherEmail && isRealEmail(teacherEmail)) {

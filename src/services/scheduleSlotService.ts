@@ -24,6 +24,9 @@ interface ScheduleSlotDto {
   duration_hours: number;
   max_students: number;
   max_capacity: number; // backward compatibility
+  session_type: "GROUP" | "PRIVATE";
+  assigned_student_id?: string | null | undefined;
+  assigned_student_name?: string | null | undefined;
   booked_count: number;
   available_seats: number;
   status: "open" | "full" | "completed" | "cancelled" | "active" | "archived";
@@ -61,6 +64,9 @@ interface CreateSlotPayload {
   duration_hours?: number; // whole number of hours from 1 to 4
   max_students?: number;
   max_capacity?: number;
+  session_type?: "GROUP" | "PRIVATE";
+  assigned_student_id?: string | null | undefined;
+  assigned_student_name?: string | null | undefined;
   room?: string;
   location?: string;
   notes?: string;
@@ -434,6 +440,10 @@ export class ScheduleSlotService {
 
       const bookedCount = mappedStudents.filter(s => s.status === "ACTIVE").length;
       const maxStudents = Number(slot.max_capacity || slot.max_students || 15);
+      const sessionType: "GROUP" | "PRIVATE" =
+        String(slot.session_type || "").toUpperCase() === "PRIVATE" || maxStudents === 1
+          ? "PRIVATE"
+          : "GROUP";
       const availableSeats = Math.max(0, maxStudents - bookedCount);
 
       return {
@@ -452,6 +462,9 @@ export class ScheduleSlotService {
         duration_hours: Number(slot.duration_hours || 1.0),
         max_students: maxStudents,
         max_capacity: maxStudents,
+        session_type: sessionType,
+        assigned_student_id: slot.assigned_student_id || (sessionType === "PRIVATE" ? mappedStudents[0]?.student_id || null : null),
+        assigned_student_name: slot.assigned_student_name || (sessionType === "PRIVATE" ? mappedStudents[0]?.student_name || null : null),
         booked_count: bookedCount,
         available_seats: availableSeats,
         status: slot.status || (slot.is_active ? "active" : "cancelled"),
@@ -522,7 +535,7 @@ export class ScheduleSlotService {
         const { data } = await supabaseAdmin.from("teachers").select("id, name, status").eq("id", payload.teacher_id).maybeSingle();
         teacher = data;
       } else {
-        const { data } = await supabaseAdmin.from("teachers").select("id, name, status").or(`teacher_id_code.eq.${payload.teacher_id},name.ilike.${payload.teacher_id}`).maybeSingle();
+        const { data } = await supabaseAdmin.from("teachers").select("id, name, status").or(`id.eq.${payload.teacher_id},teacher_id_code.eq.${payload.teacher_id},name.ilike.${payload.teacher_id}`).maybeSingle();
         teacher = data;
       }
 
@@ -532,8 +545,9 @@ export class ScheduleSlotService {
       if (teacher) {
         effectiveTeacherId = teacher.id;
         teacherName = teacher.name;
-      } else if (payload.teacher_name) {
-        teacherName = payload.teacher_name;
+      } else {
+        effectiveTeacherId = payload.teacher_id.trim();
+        if (payload.teacher_name) teacherName = payload.teacher_name;
       }
     }
 
@@ -563,14 +577,27 @@ export class ScheduleSlotService {
 
     const startParts = utcToCstParts(startUtc);
     const endParts = utcToCstParts(endUtc);
-    const maxStudents = Math.max(1, payload.max_capacity || payload.max_students || 15);
+    const requestedSessionType: "GROUP" | "PRIVATE" =
+      String(payload.session_type || "").toUpperCase() === "PRIVATE" ? "PRIVATE" : "GROUP";
+    // Private 1-on-1 tutoring strictly allows 1 student per slot (max_capacity forced to 1)
+    const maxStudents = requestedSessionType === "PRIVATE"
+      ? 1
+      : Math.max(1, payload.max_capacity || payload.max_students || 15);
+    const effectiveSessionType: "GROUP" | "PRIVATE" = maxStudents === 1 ? "PRIVATE" : requestedSessionType;
+    const assignedStudentId = effectiveSessionType === "PRIVATE" && payload.assigned_student_id
+      ? String(payload.assigned_student_id).trim() || null
+      : null;
+    const assignedStudentName = effectiveSessionType === "PRIVATE" && payload.assigned_student_name
+      ? String(payload.assigned_student_name).trim() || null
+      : null;
     const roomLabel = (payload.room || payload.notes || "Room 101").trim();
 
-    // Application-level collision guard (teacher + room time-window overlap) in addition to DB constraints
+    // Application-level collision guard (teacher + room + assigned private student time-window overlap)
+    // Allows the SAME teacher to teach multiple private students on the same day at non-overlapping times (e.g. 4pm & 7pm).
     try {
       const { data: activeRows } = await supabaseAdmin
         .from("schedules")
-        .select("id, course_name, teacher_id, teacher_name, room, notes, day_of_week, start_time, end_time, start_at, end_at, is_active, status")
+        .select("id, course_name, teacher_id, teacher_name, room, notes, day_of_week, start_time, end_time, start_at, end_at, is_active, status, assigned_student_id, assigned_student_name")
         .eq("is_active", true)
         .neq("status", "cancelled");
 
@@ -585,6 +612,9 @@ export class ScheduleSlotService {
 
         if (!isOpen && effectiveTeacherId && existing.teacher_id === effectiveTeacherId) {
           throw new Error(`Teacher Collision: ${existing.teacher_name || teacherName} is already scheduled for '${existing.course_name || "another class"}' on ${startParts.dayOfWeek} (${exStart} - ${exEnd}).`);
+        }
+        if (assignedStudentId && existing.assigned_student_id && String(existing.assigned_student_id) === assignedStudentId) {
+          throw new Error(`Student Collision: ${assignedStudentName || existing.assigned_student_name || "This student"} already has a private class on ${startParts.dayOfWeek} (${exStart} - ${exEnd}).`);
         }
         const exRoom = String(existing.room || existing.notes || "").trim().toLowerCase();
         if (roomLabel && exRoom && exRoom === roomLabel.toLowerCase()) {
@@ -618,6 +648,9 @@ export class ScheduleSlotService {
       time_slot: `${startParts.timeStr} - ${endParts.timeStr}`,
       duration_hours: durationHours,
       max_capacity: maxStudents,
+      session_type: effectiveSessionType,
+      assigned_student_id: assignedStudentId,
+      assigned_student_name: assignedStudentName,
       room: payload.room || payload.notes || "Room 101",
       notes: payload.notes || "",
       location: payload.location || "Main Academic Center",
@@ -915,6 +948,16 @@ export class ScheduleSlotService {
       .single();
     if (sErr || !slot || slot.status === "cancelled" || slot.is_active === false) {
       throw new Error("Class schedule slot not found or inactive.");
+    }
+
+    // Private 1-on-1 reservation guard: if assigned to a specific student, block other students
+    const isPrivateSlot =
+      String(slot.session_type || "").toUpperCase() === "PRIVATE" ||
+      Number(slot.max_capacity || slot.max_students || 15) === 1;
+    if (isPrivateSlot && slot.assigned_student_id && String(slot.assigned_student_id) !== String(studentId)) {
+      throw new Error(
+        `This private 1-on-1 session is reserved for ${slot.assigned_student_name || "another student"}.`
+      );
     }
 
     const { data: course } = await supabaseAdmin

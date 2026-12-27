@@ -320,6 +320,9 @@ export const createScheduleSlotHandler = async (req: Request, res: Response): Pr
       program,
       program_type,
       max_capacity,
+      session_type,
+      assigned_student_id,
+      assigned_student_name,
       students
     } = req.body;
     // Requirement 8: a slot with no teacher that teachers can take themselves
@@ -390,7 +393,10 @@ export const createScheduleSlotHandler = async (req: Request, res: Response): Pr
         location_address,
         program: effectiveProgram,
         program_type: effectiveProgram,
-        max_capacity: max_capacity || 15,
+        max_capacity: String(session_type || "").toUpperCase() === "PRIVATE" ? 1 : (max_capacity || 15),
+        session_type: String(session_type || "").toUpperCase() === "PRIVATE" ? "PRIVATE" : "GROUP",
+        assigned_student_id: assigned_student_id || null,
+        assigned_student_name: assigned_student_name || null,
         students
       });
 
@@ -418,7 +424,10 @@ export const createScheduleSlotHandler = async (req: Request, res: Response): Pr
       location_address,
       program: effectiveProgram,
       program_type: effectiveProgram,
-      max_capacity: max_capacity || 15,
+      max_capacity: String(session_type || "").toUpperCase() === "PRIVATE" ? 1 : (max_capacity || 15),
+      session_type: String(session_type || "").toUpperCase() === "PRIVATE" ? "PRIVATE" : "GROUP",
+      assigned_student_id: assigned_student_id || null,
+      assigned_student_name: assigned_student_name || null,
       students
     });
 

@@ -45,11 +45,10 @@ export function extractSessionId(token: string): string {
 }
 
 /**
- * Validates session idle state and updates lastActivity.
- * Enforces:
- * - 5 minutes idle + 30s grace = 330s maximum idle.
- * - Writes to persistent store are throttled to once per minute.
- * - On idle expiration or revocation: returns allowed: false, code: SESSION_IDLE, revoking the session.
+ * Validates session revocation state and updates lastActivity.
+ * Inactivity expiration has been disabled per client requirement — users stay signed in
+ * until they manually log out or their JWT expires.
+ * Explicit manual logout revocation (`existing.revoked`) remains enforced.
  */
 export function checkAndTouchSession(
   sessionId: string,
@@ -71,23 +70,9 @@ export function checkAndTouchSession(
       };
     }
 
-    const idleTime = now - existing.lastActivity;
-    if (idleTime > TOTAL_ALLOWED_IDLE_MS) {
-      // Session has exceeded 5m30s of inactivity -> revoke immediately
-      existing.revoked = true;
-      existing.revokedAt = now;
-      syncRevokeToDb(sessionId, userId, now);
-      return {
-        allowed: false,
-        code: "SESSION_IDLE",
-        message: "Session expired due to inactivity. Please sign in again."
-      };
-    }
-
-    // Still active: update memory timestamp
+    // No idle expiration: update memory timestamp and throttle persistent sync
     existing.lastActivity = now;
 
-    // Throttle persistent writes to once a minute
     if (now - existing.lastDbSync >= DB_THROTTLE_MS) {
       existing.lastDbSync = now;
       syncActivityToDb(sessionId, userId, now);

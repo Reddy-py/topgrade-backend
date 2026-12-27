@@ -404,6 +404,9 @@ export class ScheduleDataService {
     location_id?: string;
     location_address?: string;
     max_capacity?: number;
+    session_type?: "GROUP" | "PRIVATE";
+    assigned_student_id?: string | null;
+    assigned_student_name?: string | null;
     open_for_teachers?: boolean;
     program?: string;
     program_type?: string;
@@ -419,6 +422,17 @@ export class ScheduleDataService {
     const isOpen = payload.open_for_teachers === true || !payload.teacher_id;
     let effectiveTeacherId = isOpen ? "" : payload.teacher_id;
 
+    const isPrivate =
+      String(payload.session_type || "").toUpperCase() === "PRIVATE" ||
+      Number(payload.max_capacity || 15) === 1;
+    const effectiveCapacity = isPrivate ? 1 : (payload.max_capacity || 15);
+    const assignedStudentId = isPrivate
+      ? (payload.assigned_student_id || payload.students?.[0]?.student_id || null)
+      : null;
+    const assignedStudentName = isPrivate
+      ? (payload.assigned_student_name || payload.students?.[0]?.student_name || null)
+      : null;
+
     const slotDto = await ScheduleSlotService.createSlot({
       course_id: payload.course_id,
       course_name: payload.course_name,
@@ -428,8 +442,11 @@ export class ScheduleDataService {
       date_cst: dateCst,
       start_time_cst: payload.start_time,
       duration_hours: durHours,
-      max_students: payload.max_capacity || 15,
-      max_capacity: payload.max_capacity || 15,
+      max_students: effectiveCapacity,
+      max_capacity: effectiveCapacity,
+      session_type: isPrivate ? "PRIVATE" : "GROUP",
+      assigned_student_id: assignedStudentId,
+      assigned_student_name: assignedStudentName,
       room: payload.room || "Room 101",
       location: payload.location || "Main Academic Center",
       grade: (payload as any).grade || "All Grades",
@@ -484,6 +501,9 @@ export class ScheduleDataService {
     location_id?: string;
     location_address?: string;
     max_capacity?: number;
+    session_type?: "GROUP" | "PRIVATE";
+    assigned_student_id?: string | null;
+    assigned_student_name?: string | null;
     open_for_teachers?: boolean;
     program?: string;
     program_type?: string;

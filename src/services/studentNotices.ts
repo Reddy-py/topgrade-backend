@@ -166,33 +166,16 @@ export async function sendStudentUpdatedEmail(before: StudentDossier, after: Stu
   const newOwn = realEmail(after.email);
   const oldEmailNotice = oldOwn && newOwn && oldOwn !== newOwn ? oldOwn : null;
   const adminEmail = getPrimaryAdminEmail();
-  let subject = `Your details were updated: ${after.fullName}`;
+  const changedLabels = changes.map(c => c.label).join(", ");
+  let subject = `Student Updated: ${after.fullName} (${changedLabels})`;
   if ((to.length === 0 && !oldEmailNotice && !adminEmail) || !key) return;
 
   const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
 
   try {
-    const listHtml = `
-      <ul style="margin:8px 0;padding-left:20px;line-height:1.6;">
-        ${changes.map(c => `<li><strong>${c.label}:</strong> <span style="text-decoration:line-through;color:#94a3b8;">${c.before || "(empty)"}</span> &rarr; <span style="color:#004ac6;font-weight:600;">${c.after || "(empty)"}</span></li>`).join("")}
-      </ul>
-    `;
-    let message = `The details of ${after.fullName} at TopGrade Learning were updated on ${dateStr}.\n\nWhat changed:\n${changes.map(c => `• ${c.label}: ${c.before} → ${c.after}`).join("\n")}`;
-
-    try {
-      const tpl = await renderTemplate("STUDENT_DETAILS_UPDATED", {
-        recipient_name: after.fullName || "Student & Family",
-        student_name: after.fullName,
-        student_code: after.studentCode || "",
-        changes_list: listHtml
-      });
-      if (tpl && tpl.enabled) {
-        subject = tpl.subject;
-        message = tpl.htmlBody;
-      }
-    } catch {
-      // Fallback
-    }
+    const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const listHtml = `<ul style="margin:8px 0;padding-left:18px;line-height:1.6;">${changes.map(c => `<li><strong>${esc(c.label)}:</strong> ${esc(c.before || "(empty)")} &rarr; <strong>${esc(c.after || "(empty)")}</strong></li>`).join("")}</ul>`;
+    const message = `<strong>Student updated:</strong> ${esc(after.fullName)}${after.studentCode ? ` (${esc(after.studentCode)})` : ""}<br>${listHtml}`;
 
     const recipients: Array<{ role: "STUDENT" | "PARENT" | "ADMIN"; email: string; name: string; phone: string }> = [];
     const seen = new Set<string>();

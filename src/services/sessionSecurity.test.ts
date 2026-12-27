@@ -66,27 +66,17 @@ describe("TASK 17 - PART A: Session Security & Server-Side Idle Check", () => {
     assert.equal(rec2?.lastDbSync, t2, "DB write must be triggered after 60s");
   });
 
-  test("rejects request after more than 5 minutes idle plus 30s grace with code SESSION_IDLE and revokes session", () => {
+  test("keeps session active indefinitely without inactivity expiration", () => {
     const t0 = 1000000;
     checkAndTouchSession("sess-idle-test", "user-2", t0);
 
-    // Exactly 5 minutes + 31 seconds later (331,000 ms > 330,000 ms total allowed idle)
-    const tIdle = t0 + TOTAL_ALLOWED_IDLE_MS + 1000;
+    // Even hours later (> 5m30s), session remains active per client requirement
+    const tIdle = t0 + TOTAL_ALLOWED_IDLE_MS + 6 * 60 * 60 * 1000;
     const idleCheck = checkAndTouchSession("sess-idle-test", "user-2", tIdle);
 
-    assert.equal(idleCheck.allowed, false);
-    assert.equal(idleCheck.code, "SESSION_IDLE");
-    assert.match(idleCheck.message || "", /inactivity/i);
-
-    // Verify session was revoked in registry
-    const record = getActiveSession("sess-idle-test");
-    assert.equal(record?.revoked, true);
-    assert.equal(record?.revokedAt, tIdle);
-
-    // Subsequent call is blocked with SESSION_REVOKED
-    const followup = checkAndTouchSession("sess-idle-test", "user-2", tIdle + 5000);
-    assert.equal(followup.allowed, false);
-    assert.equal(followup.code, "SESSION_REVOKED");
+    assert.equal(idleCheck.allowed, true);
+    assert.equal(getActiveSession("sess-idle-test")?.revoked, false);
+    assert.equal(getActiveSession("sess-idle-test")?.lastActivity, tIdle);
   });
 
   test("explicit revokeSession terminates session immediately", async () => {

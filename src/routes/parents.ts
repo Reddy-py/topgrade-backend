@@ -12,6 +12,10 @@ import {
   isValidEmail,
   normEmail
 } from "../services/studentAccounts.js";
+import { dispatchMultiChannelNotification } from "../services/notificationService.js";
+import { getPrimaryAdminEmail } from "../config/adminConfig.js";
+import { logEmail } from "../services/emailLog.js";
+import { instituteToday } from "../services/instituteTime.js";
 
 const router = express.Router();
 
@@ -290,6 +294,74 @@ router.put("/:id", requireRoles("ADMIN"), async (req: AuthenticatedRequest, res)
         actor: req.user?.email || "Admin"
       }
     });
+
+    // Send short, diff-only email to Parent (if real email on file) + Admin
+    try {
+      const diffs: Array<{ label: string; before: string; after: string }> = [];
+      const prevName = String(existing.name || "").trim();
+      if (prevName !== nextName) diffs.push({ label: "Name", before: prevName || "(empty)", after: nextName || "(empty)" });
+      const prevEmail = String(existing.email || "").trim().toLowerCase();
+      const prevEmailDisplay = prevEmail.endsWith("@login.topgrade.local") ? "" : prevEmail;
+      const nextEmailDisplay = nextEmail.endsWith("@login.topgrade.local") ? "" : nextEmail;
+      if (prevEmailDisplay !== nextEmailDisplay) {
+        diffs.push({ label: "Email", before: prevEmailDisplay || "(empty)", after: nextEmailDisplay || "(empty)" });
+      }
+      const prevPhone = String(existing.phone || "").trim();
+      const newPhone = String(nextPhone || "").trim();
+      if (prevPhone !== newPhone) {
+        diffs.push({ label: "Phone", before: prevPhone || "(empty)", after: newPhone || "(empty)" });
+      }
+
+      if (diffs.length > 0) {
+        const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+        const changedLabels = diffs.map(d => d.label).join(", ");
+        const listHtml = `<ul style="margin:8px 0;padding-left:18px;line-height:1.6;">${diffs.map(d => `<li><strong>${esc(d.label)}:</strong> ${esc(d.before)} &rarr; <strong>${esc(d.after)}</strong></li>`).join("")}</ul>`;
+        const message = `<strong>Parent updated:</strong> ${esc(nextName)} (${esc(parentIdCode)})<br>${listHtml}`;
+        const subject = `Parent Updated: ${nextName} (${changedLabels})`;
+        const recipients: Array<{ role: "PARENT" | "ADMIN"; email: string; name: string; phone: string }> = [];
+        const skippedRecipients: Array<{ role: string; name?: string; email?: string; reason: string }> = [];
+        const isReal = (e?: string | null) => Boolean(e && e.includes("@") && !e.endsWith("@login.topgrade.local") && !e.endsWith(".local"));
+
+        if (isReal(nextEmailDisplay)) {
+          recipients.push({ role: "PARENT", email: nextEmailDisplay, name: nextName, phone: newPhone });
+        } else {
+          skippedRecipients.push({ role: "PARENT", name: nextName, reason: "No real parent email on file" });
+        }
+        if (prevEmailDisplay && prevEmailDisplay !== nextEmailDisplay && isReal(prevEmailDisplay)) {
+          recipients.push({ role: "PARENT", email: prevEmailDisplay, name: prevName || nextName, phone: prevPhone });
+        }
+        const adminEmail = getPrimaryAdminEmail();
+        if (isReal(adminEmail) && !recipients.some(r => r.email.toLowerCase() === adminEmail.toLowerCase())) {
+          recipients.push({ role: "ADMIN", email: adminEmail, name: "Administrator", phone: "" });
+        }
+
+        if (recipients.length > 0) {
+          const dispatchRes = await dispatchMultiChannelNotification({
+            eventType: "ADMISSION_APPROVED",
+            subject,
+            message,
+            escapeMessage: false,
+            recipients
+          });
+          if (dispatchRes?.skippedRecipients) {
+            skippedRecipients.push(...dispatchRes.skippedRecipients);
+          }
+          await logEmail(
+            "PARENT_UPDATED",
+            existing.id,
+            instituteToday(),
+            recipients.map(r => r.email),
+            subject,
+            "sent",
+            undefined,
+            diffs.map(d => `${d.label}: ${d.before} -> ${d.after}`).join("; "),
+            { changedFields: diffs.map(d => d.label), skippedRecipients }
+          );
+        }
+      }
+    } catch (emailErr: any) {
+      console.warn("[ParentUpdate] Email notice:", emailErr?.message);
+    }
 
     return res.json({ success: true, message: `Parent (${parentIdCode}) updated successfully.`, data: updated });
   } catch (err: any) {
