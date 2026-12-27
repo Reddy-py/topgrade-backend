@@ -447,10 +447,10 @@ export class ScheduleDataService {
       session_type: isPrivate ? "PRIVATE" : "GROUP",
       assigned_student_id: assignedStudentId,
       assigned_student_name: assignedStudentName,
-      room: payload.room || "Room 101",
+      room: payload.room ? String(payload.room).trim() : "",
       location: payload.location || "Main Academic Center",
       grade: (payload as any).grade || "All Grades",
-      notes: payload.room || payload.location || "Room 101"
+      notes: payload.room ? String(payload.room).trim() : (payload.location || "")
     });
 
     // If students are assigned, enroll each through the transactional booking RPC
@@ -520,7 +520,7 @@ export class ScheduleDataService {
         start_time: payload.start_time,
         end_time: payload.end_time,
         teacher_id: payload.teacher_id,
-        room: payload.room || "Room 101",
+        room: payload.room || "",
         student_ids: (payload.students || []).map(s => s.student_id)
       });
       if (conflict.hasConflict) {

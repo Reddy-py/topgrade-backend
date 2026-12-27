@@ -590,7 +590,7 @@ export class ScheduleSlotService {
     const assignedStudentName = effectiveSessionType === "PRIVATE" && payload.assigned_student_name
       ? String(payload.assigned_student_name).trim() || null
       : null;
-    const roomLabel = (payload.room || payload.notes || "Room 101").trim();
+    const roomLabel = String(payload.room || payload.notes || "").trim();
 
     // Application-level collision guard (teacher + room + assigned private student time-window overlap)
     // Allows the SAME teacher to teach multiple private students on the same day at non-overlapping times (e.g. 4pm & 7pm).
@@ -651,7 +651,7 @@ export class ScheduleSlotService {
       session_type: effectiveSessionType,
       assigned_student_id: assignedStudentId,
       assigned_student_name: assignedStudentName,
-      room: payload.room || payload.notes || "Room 101",
+      room: payload.room ? String(payload.room).trim() : "",
       notes: payload.notes || "",
       location: payload.location || "Main Academic Center",
       grade_range: payload.grade || "All Grades",

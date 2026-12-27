@@ -392,12 +392,11 @@ function buildNoBirthdaysTodayHtml(dateStr: string, activeStudentCount: number, 
 }
 
 /**
- * Scans active students and teachers and sends the automatic emails that are due today in the institute's time zone:
- *  - birthdays (to the student's email, or the parent's if the student has none)
- *  - exam good-luck wishes (exam within 2 days)
- * Wishes go out from BIRTHDAY_SEND_HOUR (default 7) local time. Safe to run as often as you like:
- * the email_log table guarantees one email per person per day.
- * If no birthdays are found today, an automated notification is sent to the admin (tglbiz101@gmail.com).
+ * Scans ALL active students and teachers and sends automatic daily birthday emails in the institute's time zone:
+ *  - birthday wishes (to the student's email, or parent's if student has none)
+ *  - ALWAYS sends a daily birthday scan summary email to Admin (tglbiz101@gmail.com) once per day
+ *    listing every student/teacher celebrating today, or "No Birthdays Today" if none.
+ * Exam wishes have been removed completely per client requirement.
  */
 export async function runAutomatedEmailScan(
   opts: { ignoreSendHour?: boolean; forceAdminDigest?: boolean } = {}
@@ -406,10 +405,11 @@ export async function runAutomatedEmailScan(
   const sendHour = parseEnvNumber("BIRTHDAY_SEND_HOUR", 7);
   const details: string[] = [];
   let birthdaysSent = 0;
-  let examWishesSent = 0;
+  const examWishesSent = 0;
+  const birthdayMatches: Array<{ role: string; name: string; code: string; dob: string }> = [];
 
   if (!opts.ignoreSendHour && now.hour < sendHour) {
-    details.push(`Waiting until ${sendHour}:00 (${instituteTimezone()}) to send today's wishes.`);
+    details.push(`Waiting until ${sendHour}:00 (${instituteTimezone()}) to send today's birthday scan.`);
     return { birthdaysSent, examWishesSent, details };
   }
 
@@ -419,12 +419,17 @@ export async function runAutomatedEmailScan(
     currentUser: { id: "system", email: "", role: "ADMIN" },
   });
 
-  for (const student of [...inMemoryStudentStore]) {
-    if ((student.status || "").toUpperCase() !== "ACTIVE") continue;
-
-    // A. Birthday
+  const activeStudents = inMemoryStudentStore.filter(s => (s.status || "").toUpperCase() === "ACTIVE");
+  for (const student of activeStudents) {
+    // A. Birthday (scan ALL active student DOBs)
     const dob = parseDobMonthAndDay(student.dob);
     if (dob && isBirthdayToday(dob, now)) {
+      birthdayMatches.push({
+        role: "STUDENT",
+        name: student.fullName,
+        code: student.studentCode || "",
+        dob: student.dob || ""
+      });
       try {
         if (await sendBirthdayGreetings(student)) {
           birthdaysSent++;
@@ -432,24 +437,6 @@ export async function runAutomatedEmailScan(
         }
       } catch (e: any) {
         details.push(`⚠️ Birthday for ${student.fullName} could not be processed: ${e?.message}`);
-      }
-    }
-
-    // B. Exam good luck
-    if (student.examDate) {
-      const examDt = new Date(student.examDate);
-      if (!isNaN(examDt.getTime())) {
-        const diffDays = Math.ceil((examDt.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
-        if (diffDays >= 0 && diffDays <= 2) {
-          try {
-            if (await sendExamGoodLuckWishes(student, student.examDate)) {
-              examWishesSent++;
-              details.push(`🍀 Exam good luck email sent for ${student.fullName} (exam ${student.examDate})`);
-            }
-          } catch (e: any) {
-            details.push(`⚠️ Exam wishes for ${student.fullName} could not be processed: ${e?.message}`);
-          }
-        }
       }
     }
   }
@@ -463,6 +450,12 @@ export async function runAutomatedEmailScan(
       const teacherDob = t.dob || t.date_of_birth || t.birth_date;
       const parsed = parseDobMonthAndDay(teacherDob);
       if (parsed && t.email && isBirthdayToday(parsed, now)) {
+        birthdayMatches.push({
+          role: "TEACHER",
+          name: t.name || "Faculty Member",
+          code: t.teacher_id_code || "",
+          dob: String(teacherDob || "")
+        });
         if (await sendTeacherBirthdayGreetings({ id: t.id, name: t.name || "Faculty Member", email: t.email, phone: t.phone || "" })) {
           birthdaysSent++;
           details.push(`🎉 Birthday email sent to teacher ${t.name} (${t.email})`);
@@ -473,47 +466,61 @@ export async function runAutomatedEmailScan(
     console.warn("Notice scanning teacher birthdays:", tErr?.message);
   }
 
-  // C. Admin Notice: If NO birthdays found today, notify Admin
-  if (birthdaysSent === 0) {
-    const adminEmail = getPrimaryAdminEmail();
-    let shouldSend = !!opts.forceAdminDigest || !!opts.ignoreSendHour;
-    let claimId: string | null = null;
+  // C. Daily Automatic Admin Birthday Scan Summary (ALWAYS sent once per day to tglbiz101@gmail.com)
+  const adminEmail = getPrimaryAdminEmail();
+  const adminSubject = birthdayMatches.length > 0
+    ? `🎂 Daily Birthday Scan: ${birthdayMatches.length} Birthday${birthdayMatches.length === 1 ? "" : "s"} Today (${now.dateStr}) — Top Grade Learning`
+    : `🎂 Daily Birthday Scan: No Birthdays Today (${now.dateStr}) — Top Grade Learning`;
 
-    if (!shouldSend) {
-      claimId = await claimEmail("NO_BIRTHDAY_ALERT", "admin", now.dateStr, [adminEmail], `🎂 Daily Birthday Scan: No Birthdays Today (${now.dateStr})`);
-      if (claimId) shouldSend = true;
-    }
+  let shouldSend = !!opts.forceAdminDigest || !!opts.ignoreSendHour;
+  let claimId: string | null = null;
+  if (!shouldSend) {
+    claimId = await claimEmail("NO_BIRTHDAY_ALERT", "admin", now.dateStr, [adminEmail], adminSubject);
+    if (claimId) shouldSend = true;
+  }
 
-    if (shouldSend) {
-      const activeStudents = inMemoryStudentStore.filter(s => (s.status || "").toUpperCase() === "ACTIVE");
-      try {
-        const result = await dispatchMultiChannelNotification({
-          eventType: "ADMISSION_APPROVED",
-          subject: `🎂 Daily Birthday Scan: No Birthdays Today (${now.dateStr}) — Top Grade Learning`,
-          message: buildNoBirthdaysTodayHtml(now.dateStr, activeStudents.length, teacherCount),
-          recipients: [{ role: "ADMIN", email: adminEmail, name: "System Administrator", phone: "" }]
-        });
-        const status = statusFromDispatch(result);
-        if (claimId) await finishEmail(claimId, status, result.failures.join("; ") || undefined);
-        else await logEmail("NO_BIRTHDAY_ALERT", "admin", now.dateStr, [adminEmail], `🎂 Daily Birthday Scan: No Birthdays Today (${now.dateStr})`, status, result.failures.join("; ") || undefined);
-        details.push(`No birthdays found today (${now.dateStr}). Status update sent to admin ${adminEmail}.`);
-      } catch (adminErr: any) {
-        if (claimId) await finishEmail(claimId, "failed", adminErr?.message);
-        console.warn("Notice sending No Birthdays Today email to admin:", adminErr?.message);
-      }
+  if (shouldSend) {
+    const esc = (v: unknown) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const summaryHtml = birthdayMatches.length > 0
+      ? `<div style="font-family:Arial,sans-serif;line-height:1.5;color:#0f172a;">
+          <h3 style="margin:0 0 8px;color:#004ac6;">Daily Birthday Scan (${esc(now.dateStr)})</h3>
+          <p style="margin:0 0 10px;">Scanned <strong>${activeStudents.length}</strong> active student DOBs and <strong>${teacherCount}</strong> teacher profiles.</p>
+          <p style="margin:0 0 6px;"><strong>Birthdays Today (${birthdayMatches.length}):</strong></p>
+          <ul style="margin:0 0 10px;padding-left:18px;">
+            ${birthdayMatches.map(b => `<li><strong>${esc(b.name)}</strong> (${esc(b.role)}${b.code ? ` · ${esc(b.code)}` : ""}) — DOB: ${esc(b.dob)}</li>`).join("")}
+          </ul>
+          <p style="margin:0;font-size:12px;color:#64748b;">Birthday emails dispatched: ${birthdaysSent}</p>
+        </div>`
+      : buildNoBirthdaysTodayHtml(now.dateStr, activeStudents.length, teacherCount);
+
+    try {
+      const result = await dispatchMultiChannelNotification({
+        eventType: "ADMISSION_APPROVED",
+        subject: adminSubject,
+        message: summaryHtml,
+        escapeMessage: false,
+        recipients: [{ role: "ADMIN", email: adminEmail, name: "System Administrator", phone: "" }]
+      });
+      const status = statusFromDispatch(result);
+      if (claimId) await finishEmail(claimId, status, result.failures.join("; ") || undefined);
+      else await logEmail("NO_BIRTHDAY_ALERT", "admin", now.dateStr, [adminEmail], adminSubject, status, result.failures.join("; ") || undefined);
+      details.push(`Daily birthday scan summary (${birthdayMatches.length} match(es)) sent to admin ${adminEmail}.`);
+    } catch (adminErr: any) {
+      if (claimId) await finishEmail(claimId, "failed", adminErr?.message);
+      console.warn("Notice sending daily birthday scan email to admin:", adminErr?.message);
     }
   }
 
   return { birthdaysSent, examWishesSent, details };
 }
 
-// The scan runs every 30 minutes. It is safe to repeat: email_log allows one wish per person per day,
-// and a restart simply continues. Nothing depends on how long the server has been running.
+// The scan runs every 30 minutes. It is safe to repeat: email_log allows one wish per person per day
+// and one daily admin birthday scan summary per day, across restarts.
 let scanInterval: NodeJS.Timeout | null = null;
 export function initializeAutomatedEmailScheduler() {
   if (scanInterval) clearInterval(scanInterval);
 
-  console.log(`⏰ Automated birthday & exam email scan started (every 30 minutes, institute time zone ${instituteTimezone()}, from ${parseEnvNumber("BIRTHDAY_SEND_HOUR", 7)}:00)...`);
+  console.log(`⏰ Automated daily birthday scan started (every 30 minutes, institute time zone ${instituteTimezone()}, from ${parseEnvNumber("BIRTHDAY_SEND_HOUR", 7)}:00)...`);
   setTimeout(() => {
     runAutomatedEmailScan().catch(err => console.warn("Initial automated email scan notice:", err?.message));
   }, 15_000);
